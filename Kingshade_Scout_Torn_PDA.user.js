@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kingshade Scout for Torn PDA
 // @namespace    https://kingshade.tools/
-// @version      0.9.6
+// @version      0.9.7
 // @downloadURL  https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/Kingshade_Scout_Torn_PDA.user.js
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/Kingshade_Scout_Torn_PDA.user.js
 // @description  KS Scout for Torn PDA: FF/EST, live faction status, countdowns, filters and sorting. Never runs on Ranked War lists.
@@ -15,6 +15,19 @@
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
+//
+// 0.9.7: ONE MAIN CHANGE: the KS server address is now warroom.kingshadeprotocol.com. Nothing else changed.
+//
+// CHANGED
+// - @connect, the address constant and the two texts that name the address (the header disclosure and the
+//   "Data sharing" line) now say warroom.kingshadeprotocol.com (the KS War Room server). Nothing else is different: the same
+//   requests, the same storage, the same texts, the same switch (off by default).
+// VERIFICATION
+// - Synthetic only (KS PDA Testrigg). Acceptance test:
+// - 1. Torn PDA: update KS Scout to 0.9.7. The sub line in the panel reads "KS · PDA · v0.9.7".
+// - 2. Gear: the key and the settings are kept, and "Share with KS" shows the same state as before the update.
+//
+// HISTORY. The text of 0.9.6, which this version replaces:
 //
 // 0.9.6: ONE MAIN CHANGE: the switch "Share with KS". Off by default. With it on, KS Scout sends YOUR OWN battle stats (five
 // numbers) to the KS War Room server, so that KS can turn Fair Fight results into stat estimates for the faction. No other
@@ -373,7 +386,7 @@
     }
 
     const NAME = "KS Scout";
-    const VERSION = "0.9.6";
+    const VERSION = "0.9.7";
     // Where the script runs, read once at start: Torn PDA injects PDA_httpGet (and its flutter bridge) before userscripts run;
     // Tampermonkey on a computer has neither. Only used for words on the screen ("PDA" / "PC", "this browser").
     const ON_TORN_PDA = typeof window.PDA_httpGet === "function" || typeof window.flutter_inappwebview !== "undefined";
