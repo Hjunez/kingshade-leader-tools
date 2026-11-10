@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PDA
 // @namespace    kingshade.torn
-// @version      1.5.195
+// @version      2.0.0
 // @description  Roster-local PDA presentation with v1.5.145 authority and shared-claim safety.
 // @author       Kingshade
 // @match        https://www.torn.com/factions.php*
@@ -15,6 +15,11 @@
 // ==/UserScript==
 
 /*
+ * 2.0.0 (2026-11-10): the KS server has its own address.
+ * ONE MAIN CHANGE: the KS server address is now https://warroom.kingshadeprotocol.com.
+ * Nothing else changed. Name, namespace, update address and every storage name
+ * are those of 1.5.195. War Dibs PC and PDA share one version number from 2.0.0.
+ *
  * 1.5.195 (2026-11-05): a Filters panel with sorting and filters on FF, stats,
  * activity, status and last action, like War Room's and FFScouter's. ONE MAIN
  * CHANGE, presentation only. Name, namespace, update address and every
@@ -628,8 +633,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs",
-    version: "1.5.195",
-    instanceKey: "__ksTornWarDibsPdaV15195Test",
+    version: "2.0.0",
+    instanceKey: "__ksTornWarDibsPdaV200Test",
     layerId: "ks-twd-pda-layer",
     rowHostPrefix: "ks-twd-pda-row-",
     panelId: "ks-twd-pda-panel",
