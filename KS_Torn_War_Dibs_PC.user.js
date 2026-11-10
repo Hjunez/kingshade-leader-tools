@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PC
 // @namespace    kingshade.torn
-// @version      1.1.19
+// @version      2.0.0
 // @downloadURL  https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Torn_War_Dibs_PC.user.js
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Torn_War_Dibs_PC.user.js
 // @description  PC TEST: DIBS as a native roster column beside Torn's Attack cell; FF and Est from FFScouter's get-stats API. War Stuff Enhanced is detected and shown read-only; it never blocks.
@@ -17,6 +17,11 @@
 // ==/UserScript==
 
 /*
+ * KS Torn War Dibs PC v2.0.0 (2026-11-10) -- the KS server has its own address.
+ * ONE MAIN CHANGE: the KS server address is now https://warroom.kingshadeprotocol.com.
+ * Nothing else changed. Name, namespace, update address and every storage name
+ * are those of 1.1.19. War Dibs PC and PDA share one version number from 2.0.0.
+ *
  * KS Torn War Dibs PC v1.1.19 (2026-11-08) -- a target in a hospital ABROAD is
  * not DIBS-able. ONE MAIN CHANGE. Name, namespace, update address and every
  * storage name are those of 1.1.18.
@@ -775,8 +780,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs PC",
-    version: "1.1.19",
-    instanceKey: "__ksTornWarDibsPcV1119",
+    version: "2.0.0",
+    instanceKey: "__ksTornWarDibsPcV200",
     rowHostPrefix: "ks-twd-wse-row-v010-",
     rosterStyleId: "ks-twd-wse-roster-style-v010",
     panelId: "ks-twd-wse-panel",
