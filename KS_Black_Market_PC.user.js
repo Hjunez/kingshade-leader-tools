@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Black Market PC
 // @namespace    kingshade.ks-black-market
-// @version      0.4.1
+// @version      0.4.2
 // @description  Travel advisor: the best runs abroad for every item sold abroad, and when to leave Torn to land right after a restock, for members of Politically Incorrect. Reads from the KS Black Market server and, for your cash, travel method and item slots, from the Torn page you have open. Never clicks, navigates or contacts Torn.
 // @author       Kingshade
 // @match        https://www.torn.com/*
@@ -15,7 +15,7 @@
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Black_Market_PC.user.js
 // ==/UserScript==
 /*
- * KS Black Market 0.4.1 (PC) — disclosure
+ * KS Black Market 0.4.2 (PC) — disclosure
  * What it does : your travel advisor. It lists the best runs abroad for every item sold abroad, not only drugs (best
  *                trips, sell abroad, bring home) for the travel method and the number of item slots you pick, strictly
  *                ordered by the profit you can expect per hour of flying. For goods you bring home it also says WHEN to
@@ -53,6 +53,9 @@
  * API key      : your own Torn key at access level Public is enough (no selections needed). It is used only for the
  *                faction membership check. If Torn rejects the key, or it does not belong to the faction, the saved
  *                key is removed and not tried again.
+ *
+ * CHANGELOG 0.4.2
+ * CHANGED      : ONE MAIN CHANGE: the KS server address is now blackmarket.kingshadeprotocol.com. Nothing else changed.
  *
  * CHANGELOG 0.4.1
  * CHANGED      : sorting is now a 'Sort:' menu with four choices: most profit per hour, safest landing,
@@ -108,7 +111,7 @@
  */
 (function () {
 'use strict';
-var KSBM_VERSION = '0.4.1';
+var KSBM_VERSION = '0.4.2';
 var KSBM_PLATFORM = 'PC';
 
 /* ================= KS Black Market — core (shared by PC and PDA) =================
