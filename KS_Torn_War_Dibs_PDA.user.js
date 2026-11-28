@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PDA
 // @namespace    kingshade.torn
-// @version      2.4.0
+// @version      2.5.0
 // @description  Roster-local PDA presentation with v1.5.145 authority and shared-claim safety.
 // @author       Kingshade
 // @match        https://www.torn.com/factions.php*
@@ -15,6 +15,45 @@
 // ==/UserScript==
 
 /*
+ * 2.5.0 (2026-11-28): Low-life life read starts the moment a target enters the 2:00 window (was: next 10 s status poll)
+ * ONE MAIN CHANGE: a target that can become a low-life DIBS (Fair Fight above 3.40 and at most 4.50, in
+ * hospital at home, not online, no DIBS on it) is READY only after a fresh life reading shows 30% or less.
+ * That reading is not allowed before the 2:00 window (unchanged), but until now the queue that makes it ran
+ * only after a roster read inside the 10 s status poll, so it started 0-10 s after the window opened (median
+ * 5-7 s in the rig; War Room: 1.1-1.9 s). Now one timer per candidate fires at the exact moment the target
+ * enters the window and starts the queue. Name, namespace, update address and every storage name are those of
+ * 2.4.0. War Dibs PC and PDA share one version number (2.5.0 for both); War Room gets the same rule (R39).
+ * FIXED
+ *   - Low-life DIBS opened up to 10 s late (the life read waited for the next status poll).
+ * CHANGED
+ *   - One one-shot timer per low-life candidate, set for (hospital until - 120 s) on the Torn clock
+ *     (getTornNowMs, the KS server clock) + 1 ms, same pattern as the War Room's scheduleGateWake. When it fires
+ *     it starts runLifeReadQueue(). Timers are set again when the roster, the server clock, the FF values or the
+ *     claims change (after each roster read, after each server clock sample, and from the 1 s row tick); at
+ *     most one timer per target; a target that is no longer a candidate loses its timer.
+ *   - Safety net: the 1 s row tick starts the queue when a candidate that is inside the window has not been
+ *     read since the window opened, so a missed timer costs at most 1 s. It does not start the queue for a
+ *     target that has already been read in this window, so the number of Torn calls does not rise: later
+ *     reads keep the 2.4.0 rhythm (roster poll, 10 s per target, 20 per minute, 35 Torn calls per minute).
+ *   - Timers are cleared when the script is suspended or closed, when the war or the key changes
+ *     (cancelLifeReads) and when the page is left.
+ *   - A life read is counted against lifeReadMinIntervalMs (10 s per target) and lifeReadsPerMinuteMax (20) from the moment its
+ *     request is sent to api.torn.com (gmXhr onSent), not from the moment the read starts. A read that never left the script (local
+ *     Torn budget used up, request stopped before it was sent) does not count; a request that was sent always counts, even if its
+ *     answer is thrown away (window change). Found by the stress test with a window change every 1.5 s (40 candidates).
+ * NOT CHANGED
+ *   - No life reading before the window (readTargetLife still returns null while the target is outside 2:00),
+ *     lifeReadMinIntervalMs (10 s per target), lifeReadsPerMinuteMax (20), lifeQueueTornCallsMax (35),
+ *     lifeMaxAgeMs (15 s), lowHpLifeMaxRatio 0.30, the FF cap 4.50, the claim chain (the fresh read before a
+ *     claim stays), the order in which the queue takes targets, colours, texts, @connect and every request.
+ *     The row is redrawn at once when a reading is stored (scanWarRows, as in 2.4.0).
+ * KNOWN ISSUES
+ *   - A claim still needs the fresh life read inside the 2:00 window; the first read takes one Torn call
+ *     (about 160 ms in the rig, more on a slow connection) after the window opens.
+ * VERIFICATION
+ *   - Synthetic only (measuring rig against the real server code, stand-in Torn and KS services). Not yet seen on
+ *     the phone. See RAPPORT_2.5.0.txt.
+ *
  * 2.4.0 (2026-11-24): Torn-style grey panel and DIBS cells (colours, borders and font family only)
  * ONE MAIN CHANGE: the panel and the DIBS buttons use Torn's own dark grey
  * colours (panel #333333, cells #222222, edges #444444, text #dddddd, green #82c91e, red #ee6666,
@@ -896,8 +935,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs",
-    version: "2.4.0",
-    instanceKey: "__ksTornWarDibsPdaV240Test",
+    version: "2.5.0",
+    instanceKey: "__ksTornWarDibsPdaV250Test",
     layerId: "ks-twd-pda-layer",
     rowHostPrefix: "ks-twd-pda-row-",
     panelId: "ks-twd-pda-panel",
@@ -1210,6 +1249,8 @@
   let lifeReadController = null;
   let lifeClaimWaitCancel = null;
   let lifeQueueRunning = false;
+  // 2.5.0: targetId -> { fireAt, handle }. One one-shot timer per low-life candidate (see syncLifeWindowTimers).
+  const lifeWindowTimers = new Map();
   let lifeContextSerial = 0;
   let lifeCapabilityKey = "";
   let lifeProfileMissing = false;
@@ -1612,6 +1653,8 @@
     if (!Number.isSafeInteger(serverTime) || serverTime < 1e11) return;
     if (typeof result.startedAt !== "number" || typeof result.endedAt !== "number") return;
     recordServerClockMs(serverTime, result.startedAt, result.endedAt);
+    // 2.5.0: the clock moved, so the window timers are set again from it.
+    if (lifeWindowTimers.size) syncLifeWindowTimers();
   }
 
   function tornClockSourceLabel() {
@@ -2564,6 +2607,8 @@
           ontimeout: () => finish({ ok: false, status: 0, responseText: "", headers: "" }),
           onabort: () => finish({ ok: false, status: 0, responseText: "", headers: "" })
         });
+        // 2.5.0: the request has left the script; onSent lets a caller count it only now (a read that never got here is not counted).
+        try { options.onSent?.(); } catch {}
       } catch { finish({ ok: false, status: 0, responseText: "", headers: "" }); }
     });
   }
@@ -3820,7 +3865,7 @@
     return true;
   }
 
-  async function tornApiRequest(path, key, { cacheBust = false, trackCredentialState = true, signal = null } = {}) {
+  async function tornApiRequest(path, key, { cacheBust = false, trackCredentialState = true, signal = null, onSent = null } = {}) {
     const isUserBasic = /^\/v2\/user\/\d+\/basic$/.test(path);
     const isUserProfile = /^\/v2\/user\/\d+\/profile$/.test(path);
     const isOwnFactionWars = path === SCRIPT.tornOwnWarsPath;
@@ -3848,7 +3893,7 @@
     const headers = cacheBust
       ? { Accept: "application/json", "Cache-Control": "no-cache", Pragma: "no-cache" }
       : { Accept: "application/json" };
-    const result = await gmXhr({ method: "GET", url: url.toString(), headers, signal });
+    const result = await gmXhr({ method: "GET", url: url.toString(), headers, signal, onSent });
     recordTornClockFromHeaders(result);
     const body = parseJsonSafe(result.responseText);
     // 1.5.187: Torn's code 5 means all of the player's tools together went over
@@ -5341,6 +5386,7 @@
       const activityCount = memberCount > 0 ? [...opponentMembersState.members.values()].filter(member => member.activity !== null).length : 0;
       const rwLabel = ownWarsState.live ? "LIVE" : (ownWarsState.phase === RW_PHASE.PREWAR ? "PREWAR" : "not confirmed");
       setTornStatusState(membersReady ? "ready" : "error", `Torn: own RW ${rwLabel} · ${memberCount} members · activity ${activityCount}/${memberCount}`, memberCount);
+      syncLifeWindowTimers();
       void runLifeReadQueue();
       scanWarRows();
       return true;
@@ -5383,6 +5429,7 @@
   // taken for another war or another opponent.
   function cancelLifeReads() {
     lifeContextSerial += 1;
+    clearLifeWindowTimers();
     lifeReadController?.abort();
     if (lifeClaimWaitCancel) lifeClaimWaitCancel();
   }
@@ -5437,14 +5484,23 @@
       currentRwPhase().phase === RW_PHASE.LIVE;
   }
 
-  function lifeHospitalSecondsForTarget(targetId) {
+  // 2.5.0: split out of lifeHospitalSecondsForTarget so the window timers use the very same tests.
+  // Returns the target's hospital release time (seconds) when it is a hospital-at-home, not-online,
+  // not-expired target with a fresh status record; otherwise null. Whether it is inside the 2:00 window is not asked here.
+  function lifeHospitalUntilForTarget(targetId) {
     const status = tornStatusForTarget(targetId);
     if (!status || status.activity === "online") return null;
     if (!isHospitalStatusValue(status.state) && !isHospitalStatusValue(status.description) && !isHospitalStatusValue(status.details)) return null;
     // 2.1.1: a target abroad (or of unknown place) is never a candidate.
     if (hospitalPlaceFromStatus(status) !== HOSPITAL_PLACE.HOME) return null;
     if (hospitalUntilExpired(status.until)) return null;
-    const seconds = hospitalRemainingSeconds(status.until);
+    return status.until;
+  }
+
+  function lifeHospitalSecondsForTarget(targetId) {
+    const until = lifeHospitalUntilForTarget(targetId);
+    if (until === null) return null;
+    const seconds = hospitalRemainingSeconds(until);
     return Number.isFinite(seconds) && seconds >= 0 && seconds <= CONFIG.gateSeconds ? seconds : null;
   }
 
@@ -5506,11 +5562,12 @@
       contextSerial === lifeContextSerial && key === effectiveTornApiKey() &&
       warId === currentWarSurface?.warId && surfaceSerial === currentWarSurface?.surfaceSerial &&
       opponentId === opponentFactionId && lifeRuntimeReady();
-    lifeReadAttempts.set(id, startedAt);
-    lifeReadTimes.push(startedAt);
+    // 2.5.0: the read counts (10 s per target, 20 per minute) from the moment the request is sent, not from the moment the read starts. A read that never
+    // reached api.torn.com (local Torn budget used up, request stopped before it left) is not counted; a request that was sent always is, even if its answer is thrown away.
+    const recordSent = () => { lifeReadAttempts.set(id, startedAt); lifeReadTimes.push(startedAt); };
     const operation = (async () => {
       try {
-        const result = await tornApiRequest("/v2/user/" + id + "/profile", key, { signal: controller.signal });
+        const result = await tornApiRequest("/v2/user/" + id + "/profile", key, { signal: controller.signal, onSent: recordSent });
         if (!current()) return null;
         const apiCode = Number(result?.body?.error?.code);
         if ([2, 10, 13, 18].includes(apiCode)) {
@@ -5583,6 +5640,76 @@
     } finally {
       lifeQueueRunning = false;
     }
+  }
+
+  // 2.5.0: the life read of a low-life candidate starts when the target enters the 2:00 window, not at the next
+  // 10 s status poll. One one-shot timer per candidate, set for (until - gateSeconds) s on the Torn clock
+  // (getTornNowMs: the KS server clock) + 1 ms -- the same pattern as the War Room's scheduleGateWake.
+  // lifeQueueCandidate is the same test the queue uses, so a target that is not a candidate has no timer.
+  // Called after each roster read, after each server clock sample and from the 1 s row tick; the timer is
+  // moved only when its moment changes by more than 5 ms (until or the clock changed), so there is at most
+  // one timer per target and the same timer is never installed twice.
+  function clearLifeWindowTimers() {
+    for (const entry of lifeWindowTimers.values()) window.clearTimeout(entry.handle);
+    lifeWindowTimers.clear();
+  }
+
+  function syncLifeWindowTimers() {
+    if (destroyed || !runtimeActive || !effectiveTornApiKey() || !lifeRuntimeReady() || lifeProfileMissing || lifeKeyFailureCode !== null) {
+      clearLifeWindowTimers();
+      return;
+    }
+    const tornNow = getTornNowMs();
+    const wanted = new Set();
+    for (const id of opponentMembersState.members.keys()) {
+      if (!lifeQueueCandidate(id)) continue;
+      const until = lifeHospitalUntilForTarget(id);
+      if (until === null || hospitalRemainingSeconds(until) === null) continue;
+      const delay = (Number(until) - CONFIG.gateSeconds) * 1000 - tornNow + 1;
+      // Already inside the window: the queue (roster read or the 1 s net) takes it from here.
+      if (!(delay > 0)) continue;
+      wanted.add(id);
+      const fireAt = nowMs() + delay;
+      const existing = lifeWindowTimers.get(id);
+      if (existing && Math.abs(existing.fireAt - fireAt) <= 5) continue;
+      if (existing) window.clearTimeout(existing.handle);
+      const entry = { fireAt, handle: null };
+      entry.handle = window.setTimeout(() => onLifeWindowTimer(id, entry), delay);
+      lifeWindowTimers.set(id, entry);
+    }
+    for (const [id, entry] of [...lifeWindowTimers]) {
+      if (wanted.has(id)) continue;
+      window.clearTimeout(entry.handle);
+      lifeWindowTimers.delete(id);
+    }
+  }
+
+  function onLifeWindowTimer(id, entry) {
+    if (lifeWindowTimers.get(id) === entry) lifeWindowTimers.delete(id);
+    if (destroyed || !runtimeActive) return;
+    void runLifeReadQueue();
+    // A timer that fired a hair before the window (the clock moved) is set again; one that fired in time leaves none.
+    syncLifeWindowTimers();
+  }
+
+  // 2.5.0 safety net, called every second from the row tick: a candidate that is inside the window and has
+  // not been read since the window opened starts the queue. A target that has been read in this window does not
+  // (its next read keeps the 2.4.0 rhythm), so the Torn call count does not rise.
+  function kickLifeQueueForUnreadWindowTarget() {
+    if (lifeQueueRunning || !lifeRuntimeReady()) return false;
+    const tornNow = getTornNowMs();
+    const deviceNow = nowMs();
+    for (const id of opponentMembersState.members.keys()) {
+      if (!lifeQueueCandidate(id)) continue;
+      if (lifeHospitalSecondsForTarget(id) === null) continue;
+      const openedAt = deviceNow - (tornNow - (Number(lifeHospitalUntilForTarget(id)) - CONFIG.gateSeconds) * 1000);
+      const lastAttempt = lifeReadAttempts.get(String(id));
+      const lastStored = lifeCache.get(String(id))?.fetchedAt;
+      if ((Number.isFinite(lastAttempt) && lastAttempt >= openedAt) || (Number.isFinite(lastStored) && lastStored >= openedAt)) continue;
+      void runLifeReadQueue();
+      return true;
+    }
+    return false;
   }
 
   async function waitForLifeClaimReadSlot(targetId, isCurrent = () => true) {
@@ -9971,6 +10098,7 @@
     if (tornRetryTimer !== null) window.clearTimeout(tornRetryTimer);
     if (mountPrimeTimer !== null) window.clearTimeout(mountPrimeTimer);
     shareStopTimers();
+    clearLifeWindowTimers();
     rowRefreshTimer = sharedPollTimer = fairFightTimer = fairFightRetryTimer = null;
     tornStatusTimer = routeHeartbeatTimer = sharedRetryTimer = tornRetryTimer = mountPrimeTimer = null;
   }
@@ -10035,7 +10163,12 @@
     const delay = Math.min(CONFIG.rowRefreshMs, Math.max(20, CONFIG.rowRefreshMs - sinceBoundary));
     rowRefreshTimer = window.setTimeout(() => {
       rowRefreshTimer = null;
-      if (runtimeActive && isRuntimeEligible()) tickVisibleHospitalCountdowns();
+      if (runtimeActive && isRuntimeEligible()) {
+        tickVisibleHospitalCountdowns();
+        // 2.5.0: window timers follow FF/claim/roster changes; the net catches a missed timer within 1 s.
+        syncLifeWindowTimers();
+        kickLifeQueueForUnreadWindowTarget();
+      }
       if (runtimeActive) scheduleRowRefreshTick();
     }, delay);
   }
