@@ -2430,6 +2430,7 @@
     var retryAfter = 0;          // Torn code 5, 9 or 17: leave it alone until then
     var capabilityKey = '';
     var contextSerial = 0;
+    var gateTimers = {};         // R39: targetId -> { handle, deviceAt, serial } - the one timer of a candidate that is not in the window yet
 
     // A new key is a new question: what Torn said about the old one is gone.
     function syncCredential() {
@@ -2462,14 +2463,23 @@
     // script's lifeHospitalSecondsForTarget: fresh status, not online, in
     // hospital, inside the window.
     function hospitalSecondsFor(targetId) {
+      var target = hospitalTargetFor(targetId);
+      if (!target) return null;
+      var seconds = hospitalRemainingSeconds(target.until);
+      return Number.isFinite(seconds) && seconds >= 0 && seconds <= CONFIG.gateSeconds ? seconds : null;
+    }
+
+    // R39: hospitalSecondsFor() without the window. The row of the roster for a target that is in hospital at home, not
+    // online and not out yet, on a roster that is not too old - or null. The window (CONFIG.gateSeconds) is the one thing
+    // left out, so the gate timers below and the queue ask the same question about everything else.
+    function hospitalTargetFor(targetId) {
       var target = targetById(targetId);
       if (!target || !rosterIsFresh() || target.activity === 'online') return null;
       if (!isHospitalStatusValue(target.state) && !isHospitalStatusValue(target.description) && !isHospitalStatusValue(target.details)) return null;
       // R34: a target abroad (or of unknown place) is never a candidate.
       if (hospitalPlaceFromStatus(target) !== HOSPITAL_PLACE.HOME) return null;
       if (hospitalUntilExpired(target.until)) return null;
-      var seconds = hospitalRemainingSeconds(target.until);
-      return Number.isFinite(seconds) && seconds >= 0 && seconds <= CONFIG.gateSeconds ? seconds : null;
+      return target;
     }
 
     function normalize(payload, targetId, fetchedAt) {
@@ -2492,6 +2502,63 @@
     function lowHp(targetId) {
       var entry = fresh(targetId);
       return Boolean(entry && Number.isFinite(entry.ratio) && entry.ratio <= CONFIG.lowHpLifeMaxRatio);
+    }
+
+    // R39: can this target's life be what opens DIBS on it when it enters the window? Low-life DIBS is for a Fair Fight above
+    // the usual limit and up to CONFIG.lowHpMaxFairFight, on a target that is in hospital at home, not online, and that
+    // nobody holds. (The scripts' lifeQueueCandidate asks the same; the queue below still reads every target in the window.)
+    function gateCandidate(targetId) {
+      if (!hospitalTargetFor(targetId)) return false;
+      var ff = fairFightOf(targetId);
+      if (ff === null || !(ff > CONFIG.maxFairFight && ff <= CONFIG.lowHpMaxFairFight)) return false;
+      var board = Claims.board();
+      if (board && board.claims[targetId]) return false;
+      return true;
+    }
+
+    function clearGateTimers() {
+      Object.keys(gateTimers).forEach(function (id) { clearTimeout(gateTimers[id].handle); });
+      gateTimers = {};
+    }
+
+    // R39: ONE one-shot timer for each candidate that is not in the window yet, set for the moment it enters it: the instant the
+    // remaining time, rounded up, first reads CONFIG.gateSeconds - scheduleGateWake()'s sum, on the clock the page counts on, +1 ms.
+    // When it goes off, onGate() runs (lifeQueueKick), so the life is asked for at 2:00 and not at the second hand's next second.
+    // Called every second and after every roster reading: a timer is moved when the time it would go off at moves by more than
+    // 5 ms (a new hospital time, a new measure of the clock), dropped when its target is no longer a candidate, and none stand
+    // when the key is not good, the page is not on screen or the war is not live. The second hand's kick stays as the safety net.
+    function syncGateTimers(onGate) {
+      syncCredential();
+      var wanted = {};
+      if (!profileMissing && keyFailureCode === null && nowMs() >= retryAfter && runtimeReady()) {
+        var tornNow = getTornNowMs();
+        (Roster.targets() || []).forEach(function (target) {
+          if (!gateCandidate(target.id)) return;
+          var ms = (target.until - CONFIG.gateSeconds) * 1000 - tornNow;
+          // A target that is in the window already is the queue's. A timer holds 2^31 - 1 ms at most.
+          if (isFinite(ms) && ms > 0 && ms < 2147483647) wanted[target.id] = ms;
+        });
+      }
+      var deviceNow = nowMs();
+      Object.keys(gateTimers).forEach(function (id) {
+        var timer = gateTimers[id];
+        if (wanted[id] === undefined || timer.serial !== contextSerial || Math.abs((deviceNow + wanted[id]) - timer.deviceAt) > 5) {
+          clearTimeout(timer.handle);
+          delete gateTimers[id];
+        }
+      });
+      Object.keys(wanted).forEach(function (id) {
+        if (gateTimers[id]) return;
+        var serial = contextSerial;
+        var deviceAt = deviceNow + wanted[id];
+        var handle = setTimeout(function onLifeWindowTimer() {
+          var own = gateTimers[id];
+          if (!own || own.handle !== handle) return;
+          delete gateTimers[id];
+          if (serial === contextSerial) onGate();
+        }, Math.ceil(wanted[id]) + 1);
+        gateTimers[id] = { handle: handle, deviceAt: deviceAt, serial: serial };
+      });
     }
 
     async function read(targetId, options) {
@@ -2530,6 +2597,17 @@
           cache[id] = entry;
           return fresh(id);
         } catch (error) {
+          // R39: a reading Roster did not send (the page's own 100 a minute) never reached Torn. It is not a reading: it does not
+          // count against the 10 s spacing or the thirty a minute, and the target is tried again at the next kick. A reading that
+          // WAS sent counts always, whatever becomes of its answer (a new key, a page left, an error from Torn).
+          if (error && error.notSent) {
+            var spent = readTimes.lastIndexOf(startedAt);
+            if (spent !== -1) readTimes.splice(spent, 1);
+            if (attempts[id] === startedAt) {
+              if (Number.isFinite(lastAttempt)) attempts[id] = lastAttempt; else delete attempts[id];
+            }
+            return null;
+          }
           if (!current()) return null;
           var apiCode = Number(error && error.tornCode);
           if (apiCode === 2 || apiCode === 10 || apiCode === 13 || apiCode === 18) {
@@ -2554,7 +2632,9 @@
     }
 
     // Soonest out first, one after another. Started after every roster
-    // reading; a queue that is already running is left to finish.
+    // reading, by the second hand every second, and (R39) at the very moment a
+    // candidate enters the window (syncGateTimers); a queue that is already
+    // running is left to finish.
     async function runQueue(onChange) {
       syncCredential();
       if (queueRunning || claimReads > 0 || profileMissing || keyFailureCode !== null || Date.now() < retryAfter || !runtimeReady()) return false;
@@ -2616,6 +2696,8 @@
       read: read,
       readForClaim: readForClaim,
       runQueue: runQueue,
+      syncGateTimers: syncGateTimers,
+      clearGateTimers: clearGateTimers,
       profileMissing: function () { syncCredential(); return profileMissing; },
       keyFailed: function () { syncCredential(); return keyFailureCode !== null; },
       statusLine: statusLine,
@@ -2626,6 +2708,7 @@
         cache = {}; capabilityKey = '';
         profileMissing = false; keyFailureCode = null; retryAfter = 0;
         contextSerial += 1;
+        clearGateTimers();   // R39
       }
     };
   })();
@@ -7236,10 +7319,19 @@
   // (one reading at a time, a target at most every ten seconds, thirty a
   // minute), so asking often costs nothing and a value is replaced before it
   // ages out. Not awaited: a life reading never holds up the roster, the board
-  // or a click. The rows are redrawn by the second hand when a reading changes
-  // what one of them says.
+  // or a click.
+  //
+  // R39: the queue is also started by a timer of its own for each candidate, set
+  // for the moment that target enters the 2:00 window (Life.syncGateTimers, here
+  // set and moved by every kick), so the first reading of a window is made at
+  // 2:00 and not up to a second after. And a reading that changes what a row says
+  // draws that row at once, through updateTargetTimes() - the same function that
+  // draws a row again when its rule answer changes - instead of waiting for the
+  // second hand's next second. updateTargetTimes() draws nothing if nothing on
+  // the rows changed, so a reading that came to the same answer redraws nothing.
   function lifeQueueKick() {
-    Life.runQueue(function () { renderAdvanced(); lifeKeyRender(); });
+    Life.syncGateTimers(lifeQueueKick);
+    Life.runQueue(function () { renderAdvanced(); lifeKeyRender(); updateTargetTimes(); });
   }
 
   async function tick() {
@@ -7460,6 +7552,7 @@
     targetClock = null;
     clearTimeout(gateTimer);
     gateTimer = null;
+    Life.clearGateTimers();   // R39
     finishTargetPress(false);
   });
   window.addEventListener('pageshow', startTargetClock);
