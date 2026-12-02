@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Black Market PDA
 // @namespace    kingshade.ks-black-market
-// @version      0.4.6
+// @version      0.5.0
 // @description  Travel advisor: the best runs abroad for every item sold abroad, and when to leave Torn to land right after a restock, for members of Politically Incorrect. Reads from the KS Black Market server and, for your cash, travel method and item slots, from the Torn page you have open. Never clicks, navigates or contacts Torn.
 // @author       Kingshade
 // @match        https://www.torn.com/*
@@ -15,7 +15,7 @@
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Black_Market_PDA.user.js
 // ==/UserScript==
 /*
- * KS Black Market 0.4.6 (PDA) — disclosure
+ * KS Black Market 0.5.0 (PDA) — disclosure
  * What it does : your travel advisor. It lists the best runs abroad for every item sold abroad, not only drugs (best
  *                trips, sell abroad, bring home) for the travel method and the number of item slots you pick, strictly
  *                ordered by the profit you can expect per hour of flying. For goods you bring home it also says WHEN to
@@ -26,6 +26,8 @@
  *                landing, leaving soonest, or most per trip. Tap a row for the details, including the cash you need (and, when your cash is known, what is
  *                missing); there you can also star a row (it goes first) or hide it. Goods you bring home that you would buy
  *                in larger numbers than are listed near the price at home are shown apart, as "Thin market".
+ *                Day plan — a chain of flights from a start time to an end time, with the chance the stock is there at each landing.
+ *                Each item is planned once per country and direction. The start and the end (TCT) are set in Settings.
  *                It also shows the KS server's own track record: how often the stock was really there when we said it
  *                would be (a line under Best trips and the section "How accurate are we?" in Settings).
  *                The numbers (also the restock times) are calculated by the KS server from public price and stock data
@@ -53,7 +55,7 @@
  *                one 'Black Market' row under Torn's bars when the panel is minimized, on your own screen only.
  * Storage      : script manager storage, keys starting with "ksBm.v1." (your Torn key, travel method, item slots, list
  *                filter, selected tab, sort order, whether the sidebar box is folded, whether Torn's values or your own are used, the last reading of the
- *                Travel Agency page, your starred and hidden rows (at most 200 each), the sign-in (valid 10 minutes) and the
+ *                Travel Agency page, your starred and hidden rows (at most 200 each), the start and the end of your Day plan, the sign-in (valid 10 minutes) and the
  *                latest prices, so the box works on every page). Your cash is kept in memory only. Nothing is stored in
  *                Torn's page or in localStorage.
  * Sharing      : your Torn key is sent to the KS Black Market server (a Cloudflare Worker) when you sign in. The server
@@ -61,6 +63,13 @@
  * API key      : your own Torn key at access level Public is enough (no selections needed). It is used only for the
  *                faction membership check. If Torn rejects the key, or it does not belong to the faction, the saved
  *                key is removed and not tried again.
+ *
+ * CHANGELOG 0.5.0
+ * ADDED        : Day plan — a chain of flights from a start time to an end time, with the chance the stock is there at each landing.
+ *                Each item is planned once per country and direction. Settings has the start and the end of the plan; they are saved on
+ *                your device (ksBm.v1.planStart, ksBm.v1.planEnd). Nothing changes in what the script requests or shares.
+ * KNOWN ISSUES : Flights more than about 11 hours ahead count only what is known now; the home leg is filled in as the forecast reaches it.
+ *                Later flights use today's prices. The plan is a good chain, not always the best possible one.
  *
  * CHANGELOG 0.4.6
  * ADDED        : Shows the KS server's own track record: how often the stock was really there when we said it would be.
@@ -138,7 +147,7 @@
  */
 (function () {
 'use strict';
-var KSBM_VERSION = '0.4.6';
+var KSBM_VERSION = '0.5.0';
 var KSBM_PLATFORM = 'PDA';
 
 /* ================= KS Black Market — core (shared by PC and PDA) =================
@@ -174,10 +183,17 @@ var KSBM_CORE = (function () {
   var GROUPS = ['all', 'drugs', 'bm', 'shop'];
   var GROUP_LABEL = { all: 'All', drugs: 'Drugs', bm: 'Black Market', shop: 'Shop items' };
   var DEFAULT_GROUP = 'all';
-  // The three tabs under the filter buttons: the key is what is saved under ksBm.v1.tab.
-  var TABS = ['trips', 'export', 'import'];
-  var TAB_LABEL = { trips: 'Best trips', export: 'Sell abroad', import: 'Bring home' };
+  // The four tabs under the filter buttons: the key is what is saved under ksBm.v1.tab. (0.5.0: Day plan after Best trips)
+  var TABS = ['trips', 'plan', 'export', 'import'];
+  var TAB_LABEL = { trips: 'Best trips', plan: 'Day plan', export: 'Sell abroad', import: 'Bring home' };
   var DEFAULT_TAB = 'trips';
+  // 0.5.0: the Day plan span. ksBm.v1.planStart = 'now' | 'HH:MM', ksBm.v1.planEnd = '24h' | 'HH:MM' (TCT = UTC); anything else is the default.
+  var PLAN_START_DEFAULT = 'now';
+  var PLAN_END_DEFAULT = '24h';
+  var PLAN_HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+  var PLAN_MAX_S = 86400;            // a plan never spans more than 24 hours
+  var PLAN_NOTHING = 'Nothing pays in this time span.';
+  var PLAN_NOTE = 'Later flights use today\'s prices. Each item is planned once.';
   var LIST_MAX = 10;                 // every tab shows its ten best
   var UNKNOWN_MAX = 5;               // and at most five more whose chance is not known yet
   var RESTOCK_STATES = ['EMPTY', 'IN_STOCK', 'STEADY', 'UNKNOWN'];
@@ -960,6 +976,237 @@ var KSBM_CORE = (function () {
     return out;
   }
 
+  /* ---------- the day plan (0.5.0) ----------
+   * A chain of flights (Torn -> country -> Torn, again and again) from a start time to an end time. Everything is on the server's clock in
+   * seconds; the time is passed in. Pure functions, no DOM, no clock.
+   * Each item is planned once per country and direction: an export has the key "x|<item>|<country>", an import "i|<item>|<country>", and a key
+   * is used at most once in a plan (your own purchase empties the stock abroad, and buying again in Torn raises the price). */
+
+  var PLAN_MAX_RUNS = 200;           // the chain is worked out again at most this many times (a guard: a plan is never left half checked)
+  var planLimitLogged = false;
+  function logPlanLimit() {
+    if (planLimitLogged) return;
+    planLimitLogged = true;
+    var cn = typeof console !== 'undefined' ? console : null;
+    try { if (cn && cn.warn) cn.warn('[KSBM] dayplan iteration limit'); } catch (e) { /* nothing to log with */ }
+  }
+  function planKey(dir, drug, country) { return dir + '|' + itemKey(drug, country); }
+
+  function validPlanStart(v) { return v === 'now' || (typeof v === 'string' && PLAN_HM_RE.test(v)) ? v : PLAN_START_DEFAULT; }
+  function validPlanEnd(v) { return v === '24h' || (typeof v === 'string' && PLAN_HM_RE.test(v)) ? v : PLAN_END_DEFAULT; }
+  function hmToS(hm) { return parseInt(hm.slice(0, 2), 10) * 3600 + parseInt(hm.slice(3, 5), 10) * 60; }
+
+  // The span of the plan. Times are compared on the whole minute. start: 'now', or the clock (TCT = UTC) saying HH:MM: this minute counts as now
+  // (10:30:20 and a start of 10:30 begins now), an earlier minute of the day is tomorrow. end: 24 hours after the start, or the first HH:MM after
+  // the minute of the start (the same minute as the start: 24 hours). Never longer than 24 hours.
+  function planWindow(nowS, start, end) {
+    var now = Math.floor(nowS);
+    var nowMin = Math.floor(now / 60) * 60;
+    var st = validPlanStart(start), en = validPlanEnd(end);
+    var S = now;
+    if (st !== 'now') {
+      S = Math.floor(now / 86400) * 86400 + hmToS(st);
+      if (S < nowMin) S += 86400;
+    }
+    S = Math.max(now, S);
+    var E = S + PLAN_MAX_S;
+    if (en !== '24h') {
+      E = Math.floor(S / 86400) * 86400 + hmToS(en);
+      if (E <= Math.floor(S / 60) * 60) E += 86400;
+    }
+    return { S: S, E: E };
+  }
+
+  // The first value of the curve at or after the landing time L (seconds): i(L) = ceil((L - generatedAt) / 120) - 1. The curve reaches L when 0 <= i <= 329.
+  function curveIndexAt(L, generatedAt) { return Math.ceil((L - generatedAt) / BIN_S) - 1; }
+
+  // o: { start, end, hidden: [keys] }. latest: with the flight times already scaled (scaleFlights). Returns
+  //   { S, E, flights: [{country, depart, landing, home, minutes, export, import, pStock, importReachFrom, value, cashNeeded}], total, count, flightMin, limited }
+  //
+  // What one flight to a country is worth when it lands at L: the best export that is still free (it does not depend on L) plus the best free
+  // import (it counts only when the curve reaches L and the chance of stock is at least HIDE_P). A home leg that cannot be counted yet counts 0 and
+  // says from when the chance is known. The value of every country at every step is kept; when a key is used it is worked out again only for the
+  // country and the steps that had picked it.
+  // The chain is found backwards over the steps of 120 s (wait, or go to a country that is home in time). If the chain uses a key twice, the flights
+  // before the first such flight are kept, their keys are taken out, and the rest is found again from the moment of the last kept flight.
+  function dayPlan(latest, method, n, flt, nowS, o) {
+    var win = planWindow(nowS, o && o.start, o && o.end);
+    var S = win.S, E = win.E;
+    var g = latest.generated_at;
+    var all = evaluateAll(latest, method, n, flt, keySet(o && o.hidden));
+    var byC = Object.create(null), codes = [];
+    var slot = function (code, min) {
+      if (!byC[code]) { byC[code] = { code: code, min: min, exps: [], imps: [], expPick: null, expValue: 0, nFree: 0, impIdx: [], impVal: [], pStk: [], reach: [], val: [] }; codes.push(code); }
+      return byC[code];
+    };
+    all.exp.forEach(function (e) {
+      if (!(e.basis > 0) || !e.p_win) return;
+      slot(e.country, e.flight_min).exps.push({ e: e, v: e.basis * e.p_win.p, key: planKey('x', e.drug, e.country) });
+    });
+    all.imp.forEach(function (i) {
+      var rs = i.restock;
+      if (!(i.basis > 0) || i.thin || !i.p_win || !rs || !rs.curve || !(rs.state === 'EMPTY' || rs.state === 'IN_STOCK' || rs.state === 'STEADY')) return;
+      slot(i.country, i.flight_min).imps.push({ i: i, key: planKey('i', i.drug, i.country), curve: rs.curve, bp: i.basis * i.p_win.p });
+    });
+    var cs = codes.map(function (code) { return byC[code]; });
+    cs.forEach(function (c) {
+      c.exps.sort(function (a, b) { return a.v !== b.v ? b.v - a.v : (a.e.drug < b.e.drug ? -1 : (a.e.drug > b.e.drug ? 1 : 0)); });
+      c.imps.sort(function (a, b) { return a.i.drug < b.i.drug ? -1 : (a.i.drug > b.i.drug ? 1 : 0); });
+      c.nFree = c.imps.length;
+    });
+    cs.sort(function (a, b) { return a.min !== b.min ? a.min - b.min : (a.code < b.code ? -1 : (a.code > b.code ? 1 : 0)); });
+    var K = Math.floor((E - S) / BIN_S);                        // the last step at which something can still be at home
+    var blocked = Object.create(null);
+
+    var pickExport = function (c) {
+      c.expPick = null;
+      c.expValue = 0;
+      for (var j = 0; j < c.exps.length; j++) if (!c.exps[j].used) { c.expPick = c.exps[j]; c.expValue = c.exps[j].v; break; }
+    };
+    var setVal = function (c, k) { c.val[k] = Math.round(c.expValue + (c.impIdx[k] >= 0 ? c.impVal[k] : 0)); };
+    var calcStep = function (c, k) {
+      var L = S + k * BIN_S + c.min * 60;
+      var idx = curveIndexAt(L, g);
+      var bi = -1, bv = 0, ps = null, reach = null;
+      if (idx > CURVE_LEN - 1) {
+        if (c.nFree > 0) reach = Math.ceil((L - CURVE_LEN * BIN_S) / 60) * 60;
+      } else if (idx >= 0) {
+        for (var j = 0; j < c.imps.length; j++) {
+          var im = c.imps[j];
+          if (im.used) continue;
+          var p = im.curve[idx] / 1000;
+          if (p < HIDE_P) continue;
+          var val = im.bp * p;
+          if (val > bv) { bi = j; bv = val; ps = p; }
+        }
+      }
+      c.impIdx[k] = bi;
+      c.impVal[k] = bv;
+      c.pStk[k] = ps;
+      c.reach[k] = reach;
+      setVal(c, k);
+    };
+    var block = function (key) {
+      if (blocked[key]) return;
+      blocked[key] = true;
+      var c = byC[key.slice(key.lastIndexOf('|') + 1)];
+      if (!c) return;
+      var kmax = K - c.min, k, q;
+      var list = key.charAt(0) === 'x' ? c.exps : c.imps;
+      for (q = 0; q < list.length; q++) if (list[q].key === key) list[q].used = true;      // the flag the loops look at
+      if (key.charAt(0) === 'x') {
+        if (c.expPick && c.expPick.key === key) { pickExport(c); for (k = 0; k <= kmax; k++) setVal(c, k); }
+      } else {
+        c.nFree--;
+        for (k = 0; k <= kmax; k++) {
+          if ((c.impIdx[k] >= 0 && c.imps[c.impIdx[k]].key === key) || (c.nFree === 0 && c.reach[k] !== null)) calcStep(c, k);
+        }
+      }
+    };
+    cs.forEach(function (c) { pickExport(c); for (var k = 0; k <= K - c.min; k++) calcStep(c, k); });
+
+    var best = [], choice = [];
+    for (var kk = K + 1; kk >= 0; kk--) { best[kk] = 0; choice[kk] = -1; }
+    var dp = function (k0) {
+      for (var k = K; k >= k0; k--) {
+        var waitV = best[k + 1], goV = -1, goC = -1;
+        for (var ci = 0; ci < cs.length; ci++) {
+          var c = cs[ci];
+          if (k + c.min > K) continue;                          // home at k + minutes (2 x flight = minutes x 120 s): not after the end
+          var v = c.val[k];
+          if (v <= 0) continue;
+          var tot = v + best[k + c.min];
+          if (tot > goV) { goV = tot; goC = ci; }
+        }
+        if (goC >= 0 && goV >= waitV) { best[k] = goV; choice[k] = goC; } else { best[k] = waitV; choice[k] = -1; }
+      }
+    };
+    var build = function (k0) {
+      var out = [], k = k0;
+      while (k <= K) {
+        if (choice[k] < 0) { k++; continue; }
+        var c = cs[choice[k]];
+        var depart = S + k * BIN_S, landing = depart + c.min * 60;
+        var im = c.impIdx[k] >= 0 ? c.imps[c.impIdx[k]].i : null;
+        var ex = c.expValue > 0 ? c.expPick.e : null;
+        out.push({ country: c.code, depart: depart, landing: landing, home: depart + c.min * 120, minutes: c.min,
+          export: ex, import: im, pStock: c.pStk[k], importReachFrom: c.reach[k], value: c.val[k],
+          cashNeeded: im ? im.cash_needed : (ex ? ex.cash_needed : 0) });
+        k += c.min;
+      }
+      return out;
+    };
+
+    var prefix = [], k0 = 0, runs = 0, flights = null, limited = false;
+    for (;;) {
+      dp(k0);
+      runs++;
+      var rest = build(k0);
+      var seen = Object.create(null), bad = -1;
+      for (var j = 0; j < rest.length && bad < 0; j++) {
+        var kx = rest[j].export ? planKey('x', rest[j].export.drug, rest[j].export.country) : null;
+        var ki = rest[j].import ? planKey('i', rest[j].import.drug, rest[j].import.country) : null;
+        if ((kx && (seen[kx] || blocked[kx])) || (ki && (seen[ki] || blocked[ki]))) bad = j;
+        else { if (kx) seen[kx] = true; if (ki) seen[ki] = true; }
+      }
+      if (bad < 0) { flights = prefix.concat(rest); break; }
+      for (j = 0; j < bad; j++) {
+        prefix.push(rest[j]);
+        if (rest[j].export) block(planKey('x', rest[j].export.drug, rest[j].export.country));
+        if (rest[j].import) block(planKey('i', rest[j].import.drug, rest[j].import.country));
+      }
+      if (bad === 0) { flights = prefix; break; }
+      if (runs >= PLAN_MAX_RUNS) { limited = true; logPlanLimit(); flights = prefix; break; }
+      k0 = Math.round((prefix[prefix.length - 1].home - S) / BIN_S);
+    }
+    var total = 0, flightMin = 0;
+    for (var f = 0; f < flights.length; f++) { total += flights[f].value; flightMin += flights[f].minutes * 2; }
+    return { S: S, E: E, flights: flights, total: total, count: flights.length, flightMin: flightMin, limited: limited };
+  }
+
+  // The chance of a flight: the parts that count multiplied (export chance, import chance x the chance the stock is there).
+  function planChance(fl) {
+    var p = 1;
+    if (fl.export) p *= fl.export.p_win.p;
+    if (fl.import) p *= fl.import.p_win.p * fl.pStock;
+    return { p: p };
+  }
+  // The advice for the label of the first flight (it counts down on the server's clock), and the one the home leg's detail lines are written from.
+  function planDepartAdvice(fl) { return { known: true, state: 'IN_STOCK', p: 1, landing: fl.landing, depart: fl.depart, restock: null, flight_s: fl.minutes * 60 }; }
+  function planImportAdvice(fl) {
+    return { known: true, state: fl.import.restock.state, p: fl.pStock, landing: fl.landing, depart: fl.depart, restock: fl.import.restock, flight_s: fl.minutes * 60 };
+  }
+  function fmtDur(minutes) {
+    var m = Math.max(0, Math.floor(minutes));
+    return m >= 60 ? Math.floor(m / 60) + 'h ' + pad2(m % 60) + 'm' : m + 'm';
+  }
+  // The line above the plan: "Plan until 23:00 TCT: 4 flights · +$2.30M expected · 14h 08m flying". null when nothing is planned.
+  function planSummary(plan) {
+    if (!plan || !plan.count) return null;
+    return 'Plan until ' + fmtTct(plan.E) + ' TCT: ' + plan.count + (plan.count === 1 ? ' flight' : ' flights') + ' · ' + fmtSignedCompact(plan.total)
+      + ' expected · ' + fmtDur(plan.flightMin) + ' flying';
+  }
+  // The two lines of a plan row (i = 0 is the first flight). cash: from Torn's sidebar or null; only the first flight says "needs $X more".
+  function planRowView(fl, i, nowS, cash) {
+    var mark = i === 0 ? timeMark(planDepartAdvice(fl), nowS) : { kind: 'later', tone: 'yellow', text: 'Leave at ' + fmtTct(fl.depart) + ' TCT' };
+    var parts = [mark.text, 'land ' + fmtTct(fl.landing), 'home ' + fmtTct(fl.home),
+      fl.importReachFrom !== null ? 'Home leg: chance shown from ' + fmtTct(fl.importReachFrom) + ' TCT' : fmtChance(planChance(fl)) + ' chance'];
+    if (i === 0 && isNum(cash) && isNum(fl.cashNeeded) && fl.cashNeeded > cash) parts.push('needs ' + fmtCompact(fl.cashNeeded - cash) + ' more');
+    return { left: (i + 1) + '. ' + countryName(fl.country), big: fmtSignedCompact(fl.value), mark: mark, line2: parts.join(' · '), positive: true };
+  }
+  function planDetailLines(fl, i, cash) {
+    var c = i === 0 ? cash : null;
+    var L = [];
+    var out = fl.export ? 'Out: ' + fl.export.drug + ' (' + fmtSigned(fl.export.basis) + ')' : 'Out: nothing';
+    var home = fl.import ? 'Home: ' + fl.import.drug + ' (' + fmtSigned(fl.import.basis) + ')'
+      : (fl.importReachFrom !== null ? 'Home: chance shown from ' + fmtTct(fl.importReachFrom) + ' TCT' : 'Home: nothing');
+    L.push(out + ' · ' + home);
+    if (fl.export) exportLines(L, fl.export, c);
+    if (fl.import) importLines(L, fl.import, planImportAdvice(fl), c);
+    L.push('Flight ' + fmtHM(fl.minutes) + ' each way');
+    return L;
+  }
+
   /* ---------- the KS server's track record as text (0.4.6) ----------
    * The row under the lists of Best trips and the section "How accurate are we?" in Settings. Only the figures the server counted, never how they are made.
    * Both are for the travel method the panel calculates with. */
@@ -1143,7 +1390,7 @@ var KSBM_CORE = (function () {
     method = rt.method;
     seats = rt.seats;
     var view = { method: method, seats: seats, group: group, tab: tab, sort: sort, cash: cash, source: rt.source, travel: rt, state: 'NO_DATA',
-      headline: HEADLINE.NO_DATA, detail: '', ageS: null, status: null, lists: null, nowS: null, dropped: 0, track: null };
+      headline: HEADLINE.NO_DATA, detail: '', ageS: null, status: null, lists: null, plan: null, nowS: null, dropped: 0, track: null };
     if (!env) return view;
     view.track = { line: trackLine(env.latest.track_record, method), sections: trackSections(env.latest.track_record, method) };
     var age = dataAgeS(env, elapsed);
@@ -1166,8 +1413,11 @@ var KSBM_CORE = (function () {
     view.nowS = nowS;
     view.state = 'OK';
     view.headline = HEADLINE.OK;
-    view.lists = advise(scaleFlights(env.latest, rt.factor), method, seats, group, nowS,
+    var scaled = scaleFlights(env.latest, rt.factor);
+    view.lists = advise(scaled, method, seats, group, nowS,
       { sort: sort, starred: cleanKeys(opts && opts.starred), hidden: cleanKeys(opts && opts.hidden) });
+    // the day plan is only worked out when its tab is the one on screen (never for the box in Torn's sidebar, never in the label clock)
+    if (tab === 'plan') view.plan = dayPlan(scaled, method, seats, group, nowS, { start: opts && opts.planStart, end: opts && opts.planEnd, hidden: cleanKeys(opts && opts.hidden) });
     return view;
   }
 
@@ -1239,6 +1489,9 @@ var KSBM_CORE = (function () {
     pAboveGrid: pAboveGrid, rStarExport: rStarExport, rStarImport: rStarImport, exportEval: exportEval,
     importEval: importEval, evaluateAll: evaluateAll, roundTrips: roundTrips,
     TABS: TABS, TAB_LABEL: TAB_LABEL, DEFAULT_TAB: DEFAULT_TAB, validTab: validTab, advise: advise, stockAdvice: stockAdvice,
+    PLAN_START_DEFAULT: PLAN_START_DEFAULT, PLAN_END_DEFAULT: PLAN_END_DEFAULT, PLAN_NOTHING: PLAN_NOTHING, PLAN_NOTE: PLAN_NOTE, TAP_HINT: TAP_HINT,
+    PLAN_MAX_RUNS: PLAN_MAX_RUNS, planKey: planKey, validPlanStart: validPlanStart, validPlanEnd: validPlanEnd, planWindow: planWindow, curveIndexAt: curveIndexAt, dayPlan: dayPlan, planChance: planChance,
+    planDepartAdvice: planDepartAdvice, planSummary: planSummary, planRowView: planRowView, planDetailLines: planDetailLines, fmtDur: fmtDur,
     timeMark: timeMark, chooseFromCurve: chooseFromCurve, chanceOf: chanceOf, sanitizeRestock: sanitizeRestock,
     clockOffsetS: clockOffsetS, serverNowS: serverNowS, fmtTct: fmtTct, fmtChance: fmtChance, fmtPerHour: fmtPerHour, fmtSellRate: fmtSellRate,
     LIST_MAX: LIST_MAX, UNKNOWN_MAX: UNKNOWN_MAX, HIDE_P: HIDE_P, SURE_P: SURE_P,
@@ -1466,6 +1719,8 @@ var KSBM_IO = (function () {
     var sort = await load('sort', KSBM_CORE.DEFAULT_SORT);
     var mode = await load('mode', KSBM_CORE.DEFAULT_MODE);
     var side = await load('side', 'open');
+    var planStart = await load('planStart', KSBM_CORE.PLAN_START_DEFAULT);
+    var planEnd = await load('planEnd', KSBM_CORE.PLAN_END_DEFAULT);
     var travel = parseStored(await load('travel', null));
     var starred = parseStored(await load('starred', null));
     var hidden = parseStored(await load('hidden', null));
@@ -1477,6 +1732,8 @@ var KSBM_IO = (function () {
       tab: KSBM_CORE.validTab(tab),
       sort: KSBM_CORE.validSort(sort),
       mode: KSBM_CORE.validMode(mode),
+      planStart: KSBM_CORE.validPlanStart(planStart),             // the Day plan span (0.5.0): 'now' or HH:MM TCT / '24h' or HH:MM TCT
+      planEnd: KSBM_CORE.validPlanEnd(planEnd),
       side: side === 'closed' ? 'closed' : 'open',                 // the box in Torn's sidebar (PC): folded in or out
       travel: KSBM_CORE.sanitizeTravel(travel),
       starred: KSBM_CORE.cleanKeys(starred),
@@ -2474,10 +2731,13 @@ var KSBM_UI = (function () {
     '.empty{color:var(--faint);padding:6px 0}',
     '.foot{margin-top:8px;color:var(--muted);font-size:11.5px;border-top:1px solid var(--line);padding-top:6px}',
     '.legend{margin-top:8px}.track{margin-top:4px}',
+    '.plansum{font-weight:700;margin:8px 0 0;color:var(--text)}.plannote{margin:2px 0 6px}',
+    '.field label.plabel{font-weight:700;color:var(--text)}.field input.ptime{width:104px}',
     '.trackbox{margin:8px 0 0}.trackbox h3{margin:6px 0 2px}.trackbox .tt{font-weight:700;color:var(--muted);font-size:12px;margin:8px 0 0}.trackbox .tl{color:var(--detail);font-size:12px;margin:2px 0}',
     '.pda .bm{width:44px;height:44px}.pda button.btn{padding:8px 12px}.pda .min{font-size:13px;padding:7px 12px}',
     '.pda .filters button{padding:10px 14px}.pda .tabs button{padding:11px 2px}.pda .row{padding:10px 2px}',
-    '.pda .sorts select{height:44px;font-size:15px}.pda .acts button{padding:8px 12px}'
+    '.pda .sorts select{height:44px;font-size:15px}.pda .acts button{padding:8px 12px}',
+    '.pda .field select,.pda .field input.ptime{min-height:40px;font-size:15px}'
   ].join('');
 
   function h(tag, cls, text) {
@@ -2501,7 +2761,7 @@ var KSBM_UI = (function () {
   var THIN_TITLE = 'Thin market';
 
   /* cb: { onToggle(open), onSaveKey(text), onRemoveKey(), onMethod(m), onSeats(n), onGroup(g), onTab(t), onSort(s), onUseTorn(),
-   *       onStar(key), onHide(key), onShowAll(), onRetry() } */
+   *       onStar(key), onHide(key), onShowAll(), onRetry(), onPlanStart(v), onPlanEnd(v) } */
   function create(platform, cb) {
     var host = document.createElement('div');
     host.id = 'ks-bm-host';
@@ -2555,6 +2815,22 @@ var KSBM_UI = (function () {
     var f2 = add(h('div', 'field'), h('label', null, 'Travel method'), methodSel);
     var f3 = add(h('div', 'field'), h('label', null, 'Item slots'), seatsIn);
     var f3b = h('div', 'note', SLOTS_HELP);
+    // ---- Day plan (0.5.0): when the plan starts and ends. Times are TCT. Saved at once: ksBm.v1.planStart / ksBm.v1.planEnd.
+    var planStartSel = h('select');
+    planStartSel.setAttribute('data-plan', 'start-mode');
+    [['now', 'Now'], ['time', 'At a time (TCT)']].forEach(function (p) { var o = h('option', null, p[1]); o.value = p[0]; planStartSel.appendChild(o); });
+    var planStartTime = h('input', 'ptime');
+    planStartTime.type = 'time';
+    planStartTime.setAttribute('data-plan', 'start-time');
+    var planEndSel = h('select');
+    planEndSel.setAttribute('data-plan', 'end-mode');
+    [['24h', '24 hours after start'], ['time', 'At a time (TCT)']].forEach(function (p) { var o = h('option', null, p[1]); o.value = p[0]; planEndSel.appendChild(o); });
+    var planEndTime = h('input', 'ptime');
+    planEndTime.type = 'time';
+    planEndTime.setAttribute('data-plan', 'end-time');
+    var fp0 = add(h('div', 'field'), h('label', 'plabel', 'Day plan'), h('span', 'note', 'Times are TCT.'));
+    var fp1 = add(h('div', 'field'), h('label', null, 'Start'), planStartSel, planStartTime);
+    var fp2 = add(h('div', 'field'), h('label', null, 'End'), planEndSel, planEndTime);
     var trackBox = h('div', 'trackbox');                              // "How accurate are we?" (0.4.6): the figures of the KS server's track record
     trackBox.style.display = 'none';
     var discl = h('div', 'note', PRIVACY);
@@ -2567,7 +2843,7 @@ var KSBM_UI = (function () {
     var showAll = h('button', 'btn sec', 'Show all');
     showAll.type = 'button';
     var hiddenField = add(h('div', 'field'), hiddenNote, showAll);
-    add(settings, summary, versionNote, f1, f1b, travelField, f2, f3, f3b, hiddenField, trackBox, discl);
+    add(settings, summary, versionNote, f1, f1b, travelField, f2, f3, f3b, fp0, fp1, fp2, hiddenField, trackBox, discl);
 
     // ---- the filter above the tabs: All / Drugs / Black Market / Shop items
     var filters = h('div', 'filters');
@@ -2626,6 +2902,19 @@ var KSBM_UI = (function () {
     methodSel.addEventListener('change', function () { cb.onMethod(methodSel.value); });
     seatsIn.addEventListener('change', function () { seatsIn.value = String(C.clampSeats(seatsIn.value)); cb.onSeats(seatsIn.value); });
     useTorn.addEventListener('click', function () { cb.onUseTorn(); });
+    // The plan span: the menu picks "Now" / "24 hours" or "At a time"; the time box holds HH:MM. A time that is not complete is not saved.
+    var planNowS = null;                                           // the server's clock at the last drawing: the first time offered when "At a time" is picked
+    function planPick(sel, time, plain, valid, send, offsetS) {
+      if (sel.value === plain) { send(plain); return; }
+      if (valid(time.value) !== time.value) {
+        time.value = planNowS === null ? (plain === 'now' ? '12:00' : '23:00') : C.fmtTct(planNowS + offsetS);
+      }
+      if (valid(time.value) === time.value) send(time.value);
+    }
+    planStartSel.addEventListener('change', function () { planPick(planStartSel, planStartTime, 'now', C.validPlanStart, cb.onPlanStart, 0); });
+    planStartTime.addEventListener('change', function () { if (C.validPlanStart(planStartTime.value) === planStartTime.value && planStartSel.value === 'time') cb.onPlanStart(planStartTime.value); });
+    planEndSel.addEventListener('change', function () { planPick(planEndSel, planEndTime, '24h', C.validPlanEnd, cb.onPlanEnd, 12 * 3600); });
+    planEndTime.addEventListener('change', function () { if (C.validPlanEnd(planEndTime.value) === planEndTime.value && planEndSel.value === 'time') cb.onPlanEnd(planEndTime.value); });
     showAll.addEventListener('click', function () { cb.onShowAll(); });
 
     // ---- the rows. Whole row = one button: it folds its details out and in; only one row is open at a time.
@@ -2691,6 +2980,45 @@ var KSBM_UI = (function () {
       return r;
     }
 
+    // One flight of the Day plan. Same look as the other rows; the label of the first one counts down with the others (tickMarks).
+    function renderPlanRow(fl, i, nowS, cash) {
+      var rv = C.planRowView(fl, i, nowS, cash);
+      var key = 'plan|' + i + '|' + fl.country;
+      var r = h('div', 'row');
+      r.setAttribute('role', 'button');
+      r.setAttribute('tabindex', '0');
+      r.setAttribute('data-kind', 'plan');
+      r.setAttribute('data-group', 'plan');
+      r.setAttribute('aria-expanded', 'false');
+      var l1 = add(h('div', 'r1'), h('span', 'name', rv.left), h('span', 'big pos', rv.big));
+      var l2 = h('div', 'r2');
+      var span = h('span', 'mark ' + rv.mark.tone, rv.mark.text);
+      if (i === 0) markEls.push({ span: span, adv: C.planDepartAdvice(fl) });
+      l2.appendChild(span);
+      l2.appendChild(document.createTextNode(' · ' + rv.line2.slice(rv.mark.text.length + 3)));
+      var det = h('div', 'details');
+      C.planDetailLines(fl, i, cash).forEach(function (line) { det.appendChild(h('div', 'd', line)); });
+      add(r, l1, l2, det);
+      var toggle = function () { setOpenRow(openKey === key ? null : key); };
+      r.addEventListener('click', toggle);
+      r.addEventListener('keydown', function (ev) {
+        if (ev.target !== r) return;
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); }
+      });
+      rowEls.push({ el: r, key: key });
+      return r;
+    }
+
+    function renderPlan(plan, nowS, cash) {
+      var s = h('div', 'list');
+      var sum = C.planSummary(plan);
+      if (!sum) { s.appendChild(h('div', 'empty', C.PLAN_NOTHING)); return s; }
+      s.appendChild(h('div', 'plansum', sum));
+      s.appendChild(h('div', 'note plannote', C.PLAN_NOTE));
+      plan.flights.forEach(function (fl, i) { s.appendChild(renderPlanRow(fl, i, nowS, cash)); });
+      return s;
+    }
+
     // The section in Settings, from KSBM_CORE.trackSections (text only, set with textContent). Nothing to show: the section is not there.
     function renderTrackBox(sec) {
       trackBox.textContent = '';
@@ -2749,13 +3077,21 @@ var KSBM_UI = (function () {
       hiddenNote.textContent = 'Hidden: ' + nHidden + ' ·';
       showAll.disabled = nHidden === 0;
       if (!ctx.settings.key) settings.open = true;
+      planNowS = view.nowS;
+      var ps = C.validPlanStart(ctx.settings.planStart), pe = C.validPlanEnd(ctx.settings.planEnd);
+      planStartSel.value = ps === 'now' ? 'now' : 'time';
+      planEndSel.value = pe === '24h' ? '24h' : 'time';
+      if (ps !== 'now') planStartTime.value = ps;
+      if (pe !== '24h') planEndTime.value = pe;
+      planStartTime.style.display = ps === 'now' ? 'none' : '';
+      planEndTime.style.display = pe === '24h' ? 'none' : '';
 
       var ok = view.state === 'OK';
       filters.classList.toggle('show', ok);
       tabs.classList.toggle('show', ok);
-      sorts.classList.toggle('show', ok);
+      sorts.classList.toggle('show', ok && view.tab !== 'plan');          // a chain of flights has no sort order
       sortSel.value = view.sort;
-      legend.textContent = C.legendFor(view.sort);
+      legend.textContent = view.tab === 'plan' ? C.TAP_HINT : C.legendFor(view.sort);
       C.GROUPS.forEach(function (g) {
         var on = g === view.group;
         filterBtns[g].classList.toggle('on', on);
@@ -2771,7 +3107,7 @@ var KSBM_UI = (function () {
       rowEls = [];
       markEls = [];
       if (ok) {
-        lists.appendChild(renderList(view.lists[view.tab], view.nowS, view.cash, view.sort));
+        lists.appendChild(view.tab === 'plan' ? renderPlan(view.plan, view.nowS, view.cash) : renderList(view.lists[view.tab], view.nowS, view.cash, view.sort));
         setOpenRow(rowEls.some(function (r) { return r.key === openKey; }) ? openKey : null);
       } else {
         openKey = null;
@@ -2779,7 +3115,7 @@ var KSBM_UI = (function () {
       legend.style.display = ok ? '' : 'none';
       var tr = view.track;
       trackRow.textContent = tr && tr.line ? tr.line : '';
-      trackRow.style.display = ok && view.tab === 'trips' && tr && tr.line ? '' : 'none';      // only under Best trips
+      trackRow.style.display = ok && (view.tab === 'trips' || view.tab === 'plan') && tr && tr.line ? '' : 'none';      // under Best trips and under the Day plan
       renderTrackBox(tr ? tr.sections : null);
     }
 
@@ -2849,7 +3185,8 @@ var KSBM_UI = (function () {
     open: false, disposed: false, env: null, fetchedAt: 0, message: null, seq: 0, appliedSeq: 0, epoch: 0, inflight: 0,
     retryAt: 0, captcha: false, clockOffsetS: 0, cash: null, travelWatch: null, moneyWatch: null,
     settings: { key: '', method: KSBM_CORE.DEFAULT_METHOD, seats: KSBM_CORE.DEFAULT_SEATS, group: KSBM_CORE.DEFAULT_GROUP, tab: KSBM_CORE.DEFAULT_TAB,
-      sort: KSBM_CORE.DEFAULT_SORT, mode: KSBM_CORE.DEFAULT_MODE, travel: null, starred: [], hidden: [], side: 'open' },
+      sort: KSBM_CORE.DEFAULT_SORT, mode: KSBM_CORE.DEFAULT_MODE, travel: null, starred: [], hidden: [], side: 'open',
+      planStart: KSBM_CORE.PLAN_START_DEFAULT, planEnd: KSBM_CORE.PLAN_END_DEFAULT },
     timer: null, staleTimer: null, clockTimer: null, captchaTimer: null, lastStart: 0, observer: null,
     side: null, sideTimer: null, lastCode: null, boxRetryAt: 0, boxInflight: false, boxBusy: false
   };
@@ -2870,7 +3207,8 @@ var KSBM_UI = (function () {
     var st = state.settings;
     var o = over || {};
     return KSBM_CORE.buildView(state.env, { method: st.method, seats: st.seats, group: o.group || st.group, tab: o.tab || st.tab, sort: o.sort || st.sort, mode: st.mode,
-      travel: st.travel, starred: st.starred, hidden: st.hidden, cash: state.cash, localS: now() / 1000, elapsedS: elapsed, nowS: serverNow() });
+      travel: st.travel, starred: st.starred, hidden: st.hidden, cash: state.cash, localS: now() / 1000, elapsedS: elapsed, nowS: serverNow(),
+      planStart: st.planStart, planEnd: st.planEnd });
   }
 
   // What is read from Torn's page counts only while the tab is visible and no captcha is shown.
@@ -3223,6 +3561,8 @@ var KSBM_UI = (function () {
       onShowAll: function () { state.settings.hidden = []; KSBM_IO.saveJson('hidden', []); render(); },
       onGroup: function (g) { state.settings.group = KSBM_CORE.validGroup(g); KSBM_IO.save('group', state.settings.group); render(); },
       onTab: function (t) { state.settings.tab = KSBM_CORE.validTab(t); KSBM_IO.save('tab', state.settings.tab); render(); },
+      onPlanStart: function (v) { state.settings.planStart = KSBM_CORE.validPlanStart(v); KSBM_IO.save('planStart', state.settings.planStart); render(); },
+      onPlanEnd: function (v) { state.settings.planEnd = KSBM_CORE.validPlanEnd(v); KSBM_IO.save('planEnd', state.settings.planEnd); render(); },
       onRetry: function () { client.reset(); state.retryAt = 0; tick(true); }
     });
     // the latest answer of an earlier page (only with a key): drawn at once, with its real age
