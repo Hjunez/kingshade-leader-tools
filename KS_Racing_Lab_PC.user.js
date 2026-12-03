@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Racing Lab
 // @namespace    https://github.com/Hjunez/kingshade-leader-tools
-// @version      0.7.4
+// @version      0.7.6
 // @description  Shows the value of each racing part for the car and track you choose, on the Parts & Modifications page of Torn. Display only on the page. Two optional switches, both off until you switch them on: share your own races and cars with Kingshade, and show real race results from the KS server on Change car.
 // @author       Kingshade [4295791]
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Racing_Lab_PC.user.js
@@ -3015,7 +3015,7 @@ const KSRL = (function () {
 })();
 
 /* ksrl-parts BEGIN - pure logic, no DOM, runs in Node the same way as the engine */
-const SCRIPT_VERSION = '0.7.4';
+const SCRIPT_VERSION = '0.7.6';
 // Claude choice 2026-11-09 (TUNE-LIMIT 2026-10-08: ratio/turbo differences of 0.2-0.5 % do not show in real races). Change only on owner decision.
 const EQUAL_WITHIN_PCT = 0.5;
 // 0.6.0: open for every member of faction 48039. Kingshade, Cheese and Schosetta are let in, with no extra call; anyone else is checked once with
@@ -5046,6 +5046,113 @@ function realResultsRows(snap, ctx, nowMs) {
 }
 /* ksrl-views END */
 
+/* ksrl-records BEGIN - 0.7.5: the track records of Torn (api.torn.com racing -> records: the top five of each track and class, car model and lap time only) for the decision "best car per track"
+   when the KS faction race data cannot be used. No DOM. Read where the panels are drawn (Your Cars, Change car, Parts), only while a racing page is open and visible, one round at a time,
+   one call at a time, and only for a track and class that is missing or older than 24 hours. Nothing is sent anywhere. The calls go through the engine (createApiClient.loadRecords): the same
+   requester, key blocking and call budget as every other call of the engine. */
+const RECORDS_STORE = 'ksrl.v1.records';
+const RECORDS_REFRESH_MS = 24 * HOUR;               // a track and class is fetched again when its answer is older than this
+const RECORDS_USE_MAX_MS = 7 * 24 * HOUR;           // a record older than this is not used by the decision (fail-closed) and counts as missing
+const RECORDS_RETRY_MS = 15 * 60 * 1000;            // after a failed call: no new round for this long
+
+// The stored records, checked by the engine (restoreRecordsStore). Anything unexpected = an empty store (everything is fetched again); nothing else is deleted.
+function recordsReadStore(gm) {
+  let raw = null;
+  try { raw = gm.get(RECORDS_STORE, null); } catch (e) { raw = null; }
+  const r = raw === null || raw === undefined ? null : KSRL.restoreRecordsStore(raw);
+  return r ? r.store : KSRL.emptyRecordsStore();
+}
+function recordsStamp(fetchedAt, nowMs, maxMs) {
+  const t = Date.parse(fetchedAt);
+  return !Number.isNaN(t) && t <= nowMs + 60000 && nowMs - t <= maxMs;
+}
+// What the decision may use: the tracks fetched within the last 7 days. null when there is none.
+function recordsForDecision(gm, nowMs) {
+  const s = recordsReadStore(gm);
+  const out = KSRL.emptyRecordsStore();
+  let any = false;
+  for (const cls of Object.keys(s.classes)) {
+    const tracks = {};
+    for (const id of Object.keys(s.classes[cls].tracks)) {
+      const t = s.classes[cls].tracks[id];
+      if (recordsStamp(t.fetchedAt, nowMs, RECORDS_USE_MAX_MS)) { tracks[id] = t; any = true; }
+    }
+    if (Object.keys(tracks).length) out.classes[cls] = { fetchedAt: s.classes[cls].fetchedAt, tracks: tracks };
+  }
+  return any ? out : null;
+}
+// The ids of the tracks of one class whose answer is not older than 24 hours.
+function recordsFreshIds(store, cls, nowMs) {
+  const out = new Set();
+  const en = store.classes[cls];
+  if (en) for (const id of Object.keys(en.tracks)) if (recordsStamp(en.tracks[id].fetchedAt, nowMs, RECORDS_REFRESH_MS)) out.add(Number(id));
+  return out;
+}
+
+// deps: { gm, now, logger, client (KSRL.createApiClient), getKey, visible, captcha }. run({ classes, trackIds }) -> { kind, loaded }.
+function createRecordsReader(deps) {
+  const gm = deps.gm;
+  const nowFn = deps.now;
+  const client = deps.client;
+  const listeners = [];
+  let gen = 0;
+  let activeGen = -1;
+  let nextAllowedMs = 0;
+
+  function notify() { for (const f of listeners) { try { f(); } catch (e) { /* a broken listener never stops the reading */ } } }
+  function out(kind, loaded) { return { kind: kind, loaded: loaded || 0 }; }
+  function cancel() { gen++; client.cancel(); }                       // a round on its way is dropped: nothing more is called, nothing more is stored
+  function clearAll() { gen++; client.cancel(); gm.del(RECORDS_STORE); nextAllowedMs = 0; notify(); }
+
+  async function run(ctx) {
+    if (!ctx || !Array.isArray(ctx.classes) || !Array.isArray(ctx.trackIds) || ctx.classes.length === 0 || ctx.trackIds.length === 0) return out('NONE');
+    if (activeGen !== -1 && activeGen === gen) return out('BUSY');
+    if (!deps.visible()) return out('HIDDEN');                       // the page is in the background: not a single call
+    if (deps.captcha()) return out('CAPTCHA');
+    const key = deps.getKey();
+    if (typeof key !== 'string' || key === '') return out('NOKEY');
+    const startMs = nowFn();
+    const first = recordsReadStore(gm);
+    const todo = [];
+    for (const cls of ctx.classes) {
+      const have = recordsFreshIds(first, cls, startMs);
+      for (const id of ctx.trackIds) if (!have.has(id)) todo.push({ cls: cls, id: id });
+    }
+    if (todo.length === 0) return out('FRESH');
+    if (startMs < nextAllowedMs) return out('THROTTLED');
+    deps.logger.addSecret(key);
+    const myGen = ++gen;
+    activeGen = myGen;
+    const stale = function () { return myGen !== gen; };
+    let loaded = 0;
+    let result = 'DONE';
+    try {
+      for (const t of todo) {
+        if (stale()) { result = 'ABORT'; break; }
+        if (!deps.visible() || deps.captcha()) { result = 'HIDDEN'; break; }
+        if (recordsFreshIds(recordsReadStore(gm), t.cls, nowFn()).has(t.id)) continue;      // another tab fetched it meanwhile
+        const res = await client.loadRecords(key, t.cls, [t.id], new Set(), {
+          onTrackRecords: function (trackId, records, iso) {
+            if (stale()) return;
+            gm.set(RECORDS_STORE, KSRL.applyTrackRecords(recordsReadStore(gm), t.cls, trackId, records, iso));
+            loaded++;
+          },
+        }, {});
+        if (stale() || res.outcome === 'STALE') { result = 'ABORT'; break; }
+        if (res.outcome === 'PARTIAL') { result = 'PARTIAL'; break; }                    // the call budget is used up: the rest is fetched the next time a panel is drawn
+        if (res.outcome !== 'OK' || res.failed > 0) { result = 'FAILED'; break; }
+      }
+    } catch (e) { result = 'FAILED'; }
+    finally { if (activeGen === myGen) activeGen = -1; }
+    if (result === 'FAILED') nextAllowedMs = nowFn() + RECORDS_RETRY_MS;
+    if (result !== 'ABORT' && loaded > 0 && !stale()) notify();
+    return out(result, loaded);
+  }
+
+  return { run: run, cancel: cancel, clearAll: clearAll, onChange: function (f) { listeners.push(f); } };
+}
+/* ksrl-records END */
+
 /* ksrl-decide BEGIN - 0.7.1: ONE answer per track instead of raw data. Pure: the cars, the data and the clock go in, the decision comes out. No DOM, no requests, nothing stored
    except the one tick "Chase track records" (settings). Everything the KS server gave is used only when it is there and not STALE; the order of the sources is fixed. */
 const SETTINGS_STORE = 'ksrl.v1.settings';
@@ -5117,14 +5224,33 @@ function factionDataIssue(reasons) {
 }
 const FACTION_NOTE_PARTS_END = ' — the best car per track cannot be checked yet.';
 const FACTION_NOTE_CARS_END = ' — Best is from the model only.';
+// 0.7.5: when the Torn track record chose the car (no KS races), the note says so instead of "the model only"; records for some tracks and the model for others: both are named.
+const FACTION_NOTE_CARS_END_RECORDS = ' — Best is from Torn records.';
+const FACTION_NOTE_CARS_END_MIXED = ' — Best is from Torn records and the model.';
+// the end of the Cars note for these decisions (decideTrack results): by the sources of their best cars
+function factionNoteCarsEnd(decs) {
+  let rec = false;
+  let model = false;
+  for (const d of decs || []) {
+    if (!d || !d.best) continue;
+    if (d.best.source === 'track record') rec = true;
+    else if (d.best.source === 'model') model = true;
+  }
+  return rec ? (model ? FACTION_NOTE_CARS_END_MIXED : FACTION_NOTE_CARS_END_RECORDS) : FACTION_NOTE_CARS_END;
+}
 function factionDataNote(reasons, end) {
   const issue = factionDataIssue(reasons);
   return issue === null ? null : 'KS faction race data ' + issue + end;
 }
 
-function decidePctText(p, chase) { return Math.max(0, p).toFixed(chase ? 2 : 1) + ' %'; }
+function decidePctText(p, chase) { return Math.abs(p).toFixed(chase ? 2 : 1) + ' %'; }
 // "x.x % slower"; under 0.5 % (and no chase) the difference has not shown up in races: "same speed in races"
+// 0.7.6: a NEGATIVE value (the car is faster than the one it is compared with) is never "same speed": "x.x % faster" (the same size as it would be shown, 0.05 % / 0.005 % is what rounds to 0)
 function decideSlower(p, chase) {
+  if (p < 0) {
+    if (chase) return -p < 0.005 ? 'same speed' : decidePctText(p, true) + ' faster';
+    return -p < 0.05 ? 'same speed in races' : decidePctText(p, false) + ' faster';
+  }
   if (chase) return p < 0.005 ? 'same speed' : decidePctText(p, true) + ' slower';
   return p < DECIDE_KEEP_PCT ? 'same speed in races' : decidePctText(p, false) + ' slower';
 }
@@ -5146,7 +5272,7 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   const upgrades = Array.isArray(data.upgrades) ? data.upgrades : null;
   const out = {
     trackId: tid, trackTitle: title, surface: surface, allowed: allowed, chase: isChase, laps: null, best: null, yours: null, allWrong: false,
-    have: false, gap: null, rec: null, swaps: [], why: '', badges: {}, badgeKinds: {}, rows: [],
+    have: false, gap: null, rec: null, swaps: [], sameModelCar: null, why: '', badges: {}, badgeKinds: {}, rows: [],
   };
 
   // ---- laps and the races of all drivers on this track (car models of the allowed classes, enough races and drivers)
@@ -5310,17 +5436,32 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   // ---- 1d) the recommendation
   const g = out.gap ? out.gap.pct : null;
   const src = out.gap && out.gap.source ? out.gap.source : 'model';
-  if (best && yours && sameModel && !out.have) {      // which parts turn this car into the best build (gearbox, turbo, surface ...)
+  // which parts turn a car of the best model into the best build (gearbox, turbo, surface ...)
+  function swapsFor(c) {
+    const list = [];
     const mb = modelBest(best.carItemId);
     if (mb && upgrades) {
       const byId = partsById(upgrades);
-      const fitted = (yours.car.parts || []).map(function (id) { return byId.get(id); }).filter(function (u) { return !!u; });
+      const fitted = (c.parts || []).map(function (id) { return byId.get(id); }).filter(function (u) { return !!u; });
       for (const bp of mb.parts) {
-        if ((yours.car.parts || []).indexOf(bp.id) >= 0) continue;
+        if ((c.parts || []).indexOf(bp.id) >= 0) continue;
         const was = fitted.find(function (f) { return f.subcategory === bp.subcategory; });
-        out.swaps.push({ id: bp.id, name: bp.name, points: bp.cost.points, subcategory: bp.subcategory, replaces: was ? was.name : null });
+        list.push({ id: bp.id, name: bp.name, points: bp.cost.points, subcategory: bp.subcategory, replaces: was ? was.name : null });
       }
     }
+    return list;
+  }
+  if (best && yours && sameModel && !out.have) out.swaps = swapsFor(yours.car);
+  // 0.7.6: yours is another car model than BEST and not as good, but you HAVE a car of the best model (not built up for this track yet): the answer says so.
+  // The one of them with the shortest model lap (equal: the lowest id), in the class and with the right surface parts.
+  if (best && yours && !sameModel && !out.have) {
+    let smc = null;
+    const lapOf = function (r) { return r.lap === null ? Infinity : r.lap; };
+    for (const r of rows) {
+      if (r.carItemId !== best.carItemId || !r.inClass || r.surf === 2) continue;
+      if (smc === null || lapOf(r) < lapOf(smc) || (lapOf(r) === lapOf(smc) && r.id < smc.id)) smc = r;
+    }
+    if (smc) out.sameModelCar = { id: smc.id, name: smc.name, carItemId: smc.carItemId, code: smc.code, surf: smc.surf, lap: smc.lap, p10: smc.p10, own: smc.own, car: smc.car, swaps: swapsFor(smc.car) };
   }
   if (best && yours) {
     if (isChase) {
@@ -5358,8 +5499,12 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     }
     else if (!r.inClass) { out.badges[key] = dc + 'class too high for this race'; out.badgeKinds[key] = 'plain'; }
     else if (r.surf === 2) { out.badges[key] = dc + 'wrong parts for this track'; out.badgeKinds[key] = 'bad'; }
+    else if (out.sameModelCar && r.id === out.sameModelCar.id) { out.badges[key] = dc + 'best car model · build it up in Parts'; out.badgeKinds[key] = 'plain'; }      // 0.7.6: the best car model, not built up for this track yet
     else {
-      const gp = yref ? gapBetween(r, yref) : null;
+      // 0.7.6: compared the way YOURS was chosen: by the model lap when both cars have one (a gap between two car models taken from the races could say "same speed" for a faster car)
+      let gp = null;
+      if (yours && r.lap !== null && yours.lap !== null) gp = { pct: (r.lap - yours.lap) / yours.lap * 100, source: 'model' };
+      else if (yref) gp = gapBetween(r, yref);
       const phrase = gp === null ? 'no estimate' : decideSlower(gp.pct, isChase);
       out.badges[key] = dc + phrase;
       out.badgeKinds[key] = / slower$/.test(phrase) ? 'bad' : 'plain';      // 0.7.2: a car that makes the time worse is red
@@ -5375,7 +5520,7 @@ function ansRed(s) { return { t: s, r: true }; }
 function slowerSegs(before, phrase, after) {
   const segs = [];
   if (before) segs.push(ansT(before));
-  segs.push(/ slower$/.test(phrase) ? ansRed(phrase) : ansT(phrase));
+  segs.push(/ slower$/.test(phrase) ? ansRed(phrase) : ansT(phrase, / faster$/.test(phrase)));      // 0.7.6: "x.x % faster" is green (the time gets better), "same speed ..." plain
   if (after) segs.push(ansT(after));
   return segs;
 }
@@ -5413,6 +5558,13 @@ function changeAnswerRows(d, ctx) {
       const tail = d.chase && d.swaps.length ? ' To match it: ' + d.swaps.map(function (s) { return s.name + ', ' + s.points + ' RP'; }).join('; ') + '.' : '';
       if (d.gap) add('ksrl-ans-line', slowerSegs('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase), ' (' + (d.gap.source || 'model') + ').' + tail));
       else add('ksrl-ans-line', [ansT('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below).' + tail)]);
+    } else if (y && d.sameModelCar) {
+      // 0.7.6: you have a car of the best model, but it is not built up for this track yet; until it is, the answer is your best car
+      const s = d.sameModelCar;
+      const tail = d.chase && s.swaps.length ? ' To match it: ' + s.swaps.map(function (x) { return x.name + ', ' + x.points + ' RP'; }).join('; ') + '.' : '';
+      const before = 'You have the car, not the build: your ' + nameCode(s.name, s.code) + ' #' + s.id + ' is not built up for ' + d.trackTitle + ' yet. Until it is, use your ' + nameCode(y.name, y.code) + ' (green below)';
+      if (d.gap) add('ksrl-ans-line', slowerSegs(before + ' — ', decideSlower(d.gap.pct, d.chase), ' (' + (d.gap.source || 'model') + ').' + tail));
+      else add('ksrl-ans-line', [ansT(before + '.' + tail)]);
     } else if (y) {
       if (d.gap) add('ksrl-ans-line', slowerSegs('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase), ' (' + (d.gap.source || 'model') + ').'));
       else add('ksrl-ans-line', [ansT('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below).')]);
@@ -5597,7 +5749,7 @@ const CSS = [
 
 const ABOUT_LINES = [
   'Purpose: shows the value of each racing part for the car and track you choose, on the Parts & Modifications page. On the page it only displays. It never clicks, buys or navigates.',
-  'Stored in this browser (Tampermonkey storage): your Torn API key, cached answers from the Torn API, the track you chose for each car, and the settings of the sharing switch (on or off, whether its details are folded away, how far your races were sent), the settings of the "' + VIEWS_TITLE + '" switch (on or off, whether its details are folded away), the answers read from the KS server for it (at most 15 minutes old when used), the tick "' + CHASE_TITLE + '" (on or off) and whether "Details & settings" is open (one choice for all panels), a short login to the KS server, and whether you have read what changed in the sharing text. The key is never shown again after you save it.',
+  'Stored in this browser (Tampermonkey storage): your Torn API key, cached answers from the Torn API (among them the track records of Torn: car model and lap time of the top five per track and class, no driver names), the track you chose for each car, and the settings of the sharing switch (on or off, whether its details are folded away, how far your races were sent), the settings of the "' + VIEWS_TITLE + '" switch (on or off, whether its details are folded away), the answers read from the KS server for it (at most 15 minutes old when used), the tick "' + CHASE_TITLE + '" (on or off) and whether "Details & settings" is open (one choice for all panels), a short login to the KS server, and whether you have read what changed in the sharing text. The key is never shown again after you save it.',
   'Kept until you press Remove key, which deletes all of it. Cached answers are replaced when they expire: 5 minutes for your enlisted cars, 24 hours for the rest.',
   'Shared: nothing, unless you switch on "' + SHARE_TITLE + '" (off to begin with). The script talks to api.torn.com (your key goes there) and, only with a switch on, to racing.kingshadeprotocol.com. What the sharing switch sends is listed under that switch. "' + VIEWS_TITLE + '" (also off to begin with) only reads from the KS server and is listed in the Cars panel.',
   'Key level: Custom, with access to user → basic, enlistedcars, faction, races and racing → cars, carupgrades, records, tracks.',
@@ -5656,6 +5808,14 @@ function boot() {
     gm: gm, now: deps.now, logger: logger, ks: ks,
     getKey: function () { const k = gm.get(KEY_STORE, ''); return typeof k === 'string' && k !== '' ? k : null; },
     getOwnId: function () { return store.readOwnId(); },
+    visible: function () { return document.visibilityState === 'visible'; },
+    captcha: function () { return !!document.querySelector(CAPTCHA_SELECTOR); },
+  });
+  // 0.7.5: the track records of Torn (racing -> records) for the decision, fetched through the engine (loadRecords), read where the panels are drawn. Not a switch: it only reads api.torn.com with your own key.
+  const records = createRecordsReader({
+    gm: gm, now: deps.now, logger: logger,
+    client: KSRL.createApiClient({ fetchImpl: function () { return window.fetch.apply(window, arguments); }, logger: logger, now: deps.now }),
+    getKey: function () { const k = gm.get(KEY_STORE, ''); return typeof k === 'string' && k !== '' ? k : null; },
     visible: function () { return document.visibilityState === 'visible'; },
     captcha: function () { return !!document.querySelector(CAPTCHA_SELECTOR); },
   });
@@ -5965,6 +6125,7 @@ function boot() {
     store.clearAll();
     share.clearAll();                      // Remove key deletes the sharing switch, its cursor and its login too
     views.clearAll();                      // 0.7.0: and the "Show KS faction race data" switch with what it read
+    records.clearAll();                    // 0.7.5: and the Torn track records it kept
     gm.del(SHARE_NOTICE_STORE);
     gm.del(SETTINGS_STORE);                // 0.7.1: and the tick "Chase track records"
     if (st.share.timer !== null) { clearTimeout(st.share.timer); st.share.timer = null; }
@@ -5979,17 +6140,22 @@ function boot() {
   function partsRelevantTracks(d) {
     const all = carTracksSorted(d.tracks);
     st.ui.factionNote = null;
+    st.ui.factionNoteList = null;
     try {
       const mine = d.enlistedItems.filter(function (e) { return e.is_removed !== true; });
       const allowed = classesFrom(readCarsPage(document).playerClass || highestClass(mine));
       if (allowed.length === 0) return all;
-      const dd = decisionData(views.snapshot(), deps.now(), { racingCars: d.racingCars, upgrades: d.upgrades, partsClass: d.partsClass });
+      const dd = decisionData(views.snapshot(), deps.now(), { racingCars: d.racingCars, upgrades: d.upgrades, partsClass: d.partsClass, records: recordsForDecision(gm, deps.now()) });
       st.ui.factionNote = factionDataNote(dd.reasons, FACTION_NOTE_PARTS_END);
       const chase = settingsReadChase(gm);
-      return all.filter(function (tr) {
+      let viaRecord = false;
+      const list = all.filter(function (tr) {
         const dec = decideTrack(tr, null, allowed, d.enlistedItems, dd, chase);
+        if (dec.best && dec.best.carItemId === d.enlisted.car_item_id && dec.best.source === 'track record') viaRecord = true;
         return !!((dec.best && dec.best.carItemId === d.enlisted.car_item_id) || (dec.yours && dec.yours.id === d.enlisted.id));
       });
+      st.ui.factionNoteList = viaRecord ? st.ui.factionNote : null;      // 0.7.5: a track is in the list because of the Torn record while the KS data was missing: the grey note stays above
+      return list;
     } catch (e) { return all; }
   }
   // The track of the panel: the one the player chose earlier when it is still in the list, else the first of the list; none when the list is empty. Nothing is stored here.
@@ -6069,6 +6235,7 @@ function boot() {
       // 0.7.4: "not the best car on any track" is a conclusion; it is only written when the KS faction data it rests on was there and fresh
       if (ui.trackId === null) body.appendChild(row(ui.factionNote || 'Your ' + d.car.car_item_name + ' is not the best car on any track — there is no track to build it for.'));
       else {
+        if (ui.factionNoteList) body.appendChild(h('div', 'ksrl-facnote', ui.factionNoteList));      // 0.7.5: the Torn record was enough for the list; the KS data note stays, in grey, above the advice
         if (sentence) body.appendChild(ansEl(sentence.segs, 'ksrl-ans ksrl-ans-parts'));
         else body.appendChild(firstRow);
         const trackLine = h('div', 'ksrl-row');
@@ -6200,6 +6367,7 @@ function boot() {
     c.last = null;
     c.paused = false;
     views.cancel();                       // 0.7.0: a read of the KS server that is on its way is dropped when the car view is left
+    records.cancel();                     // 0.7.5: and a round of Torn track records
     dropStyleIfUnused();
   }
 
@@ -6362,6 +6530,14 @@ function boot() {
     carsSyncBadges();
   }
   views.onChange(carsRedraw);
+  // 0.7.5: one round of Torn track records for the classes you may race and the tracks of racing/tracks; a track and class is fetched only when it is missing or older than 24 hours. Never started by a redraw.
+  function recordsTick(allowed, tracks) {
+    if (!allowed || allowed.length === 0) return;
+    const ids = [];
+    for (const t of tracks || []) if (t && t.title !== null && Number.isInteger(t.id)) ids.push(t.id);
+    records.run({ classes: allowed, trackIds: ids }).then(function () { /* the panels are redrawn by onChange */ }, function () { /* a failed round leaves the old records in use */ });
+  }
+  records.onChange(carsRedraw);
   // 0.7.4: the same for the Parts panel: the track list is worked out again from what the reader has now. Never starts a read (render does not), so no read can start the next.
   function partsRedraw() {
     const ui = st.ui;
@@ -6370,6 +6546,7 @@ function boot() {
     render();
   }
   views.onChange(partsRedraw);
+  records.onChange(partsRedraw);
 
   function carsAgeText(ms) {
     const n = Math.floor(ms / 60000);
@@ -6417,7 +6594,10 @@ function boot() {
   // 0.7.4: Your Cars reads the KS views too (as Change car did), so the panel never works from views nobody read. A redraw by the reader (redrawOnly) never starts a read.
   function carsFinish(page, data, ageMs, redrawOnly) {
     carsDraw(page, data, ageMs);
-    if (!redrawOnly) viewsTick(false);
+    if (!redrawOnly) {
+      viewsTick(false);
+      recordsTick(classesFrom(page.playerClass || highestClass(data.cars)), data.tracks);      // 0.7.5: and the Torn track records, when they are missing or older than 24 hours
+    }
   }
 
   function carsDraw(page, data, ageMs) {
@@ -6426,7 +6606,7 @@ function boot() {
     const footers = [CARS_NOTE, 'Your cars: Torn API data from ' + carsAgeText(ageMs) + ' ago'];
     // 0.7.1: what the answers may use: the model, your cars, and the three KS views when the switch is on and they are there and not STALE
     const chase = settingsReadChase(gm);
-    const dd = decisionData(views.snapshot(), deps.now(), { racingCars: data.racingCars, upgrades: data.upgrades, partsClass: data.partsClass });
+    const dd = decisionData(views.snapshot(), deps.now(), { racingCars: data.racingCars, upgrades: data.upgrades, partsClass: data.partsClass, records: recordsForDecision(gm, deps.now()) });
     const allowed = classesFrom(page.playerClass || highestClass(data.cars));
     if (page.view === 'change') {
       const track = resolveCurrentTrack(page.trackText, data.tracks);
@@ -6440,11 +6620,13 @@ function boot() {
       c.state = { badges: rank.badges, green: new Set(rank.greenCarIds) };
       // 0.7.1: the ONE answer for this track (the ranking above and the real results below move under "Show the data"). A problem in it falls back to the ranking and its badges.
       let answer = null;
+      let noteDecs = [];
       if (allowed.length === 0) answer = [{ cls: 'ksrl-ans ksrl-ans-warn', segs: [{ t: 'UNKNOWN: your racing class could not be read, so no best car can be named.' }] }];
       else {
         try {
           const lapsM = /(\d+)\s+laps?\b/i.exec(page.trackText || '');
           const dec = decideTrack(track, lapsM ? Number(lapsM[1]) : null, allowed, data.cars, dd, chase);
+          noteDecs = [dec];
           answer = changeAnswerRows(dec, { inRaceCarId: inRace ? inRace.id : null });
           c.state = { badges: dec.badges, green: new Set(dec.yours ? [dec.yours.id] : []) };
         } catch (e) { answer = [{ cls: 'ksrl-ans ksrl-ans-warn', segs: [{ t: 'UNKNOWN: the answer for this track could not be worked out.' }] }]; }
@@ -6456,7 +6638,7 @@ function boot() {
         const pageCars = page.cars.map(function (x) { return data.cars.find(function (e) { return e.id === x.id; }); }).filter(function (e) { return !!e; });
         real = realResultsRows(views.snapshot(), { trackId: track.id, trackTitle: track.title, laps: lm ? Number(lm[1]) : null, cars: pageCars }, deps.now());
       } catch (e) { real = [{ cls: 'ksrl-rr ksrl-rr-warn', segs: [{ t: 'UNKNOWN: the real results could not be shown.' }] }]; }
-      carsRenderRows(carsChangeSegs(rank, inRace ? inRace.id : null), footers, { answer: answer, real: real, withSwitch: true, note: factionDataNote(dd.reasons, FACTION_NOTE_CARS_END) });
+      carsRenderRows(carsChangeSegs(rank, inRace ? inRace.id : null), footers, { answer: answer, real: real, withSwitch: true, note: factionDataNote(dd.reasons, factionNoteCarsEnd(noteDecs)) });
     } else {
       c.state = { badges: null };
       // 0.7.1: one row per track (the best car and yours); the sources of each row are under "Show the data". The table with the "next:" row is gone.
@@ -6464,7 +6646,7 @@ function boot() {
       let decs = null;
       try { decs = carTracksSorted(data.tracks).map(function (tr) { return decideTrack(tr, null, allowed, data.cars, dd, chase); }); } catch (e) { decs = null; }
       if (decs === null) carsRenderRows(['UNKNOWN: the answers for the tracks could not be worked out.'], footers, { withSwitch: true });
-      else carsRenderRows(listSourceLines(decs), footers, { answer: listAnswerRows(decs), withSwitch: true, note: factionDataNote(dd.reasons, FACTION_NOTE_CARS_END) });
+      else carsRenderRows(listSourceLines(decs), footers, { answer: listAnswerRows(decs), withSwitch: true, note: factionDataNote(dd.reasons, factionNoteCarsEnd(decs)) });
     }
   }
 
@@ -6676,6 +6858,7 @@ function boot() {
     ui.kind = 'ready';
     ui.trackId = null; ui.view = null; ui.viewTrackId = undefined;      // the track and the view are chosen in render (partsPickTrack)
     render();
+    try { recordsTick(classesFrom(readCarsPage(document).playerClass || highestClass(d.enlistedItems.filter(function (e) { return e.is_removed !== true; }))), d.tracks); } catch (e) { /* no records round */ }      // 0.7.5: the Torn track records, when they are missing or older than 24 hours
     viewsTick(false);         // 0.7.4: the KS faction data is read where it is used (same switch, same 15 minute rule as on Change car); the reader redraws the panel when it is done (partsRedraw)
   }
 
@@ -6757,6 +6940,7 @@ function boot() {
   function stopAll() {
     share.cancel();
     views.cancel();
+    records.cancel();
     if (st.share.timer !== null) { clearTimeout(st.share.timer); st.share.timer = null; }
     raceStopObservers();
     st.cars.gen++;
@@ -6797,6 +6981,9 @@ if (typeof document === 'undefined') {
     VIEWS_SWITCH_STORE: VIEWS_SWITCH_STORE, VIEWS_CACHE_STORE: VIEWS_CACHE_STORE, VIEWS_DETAILS_STORE: VIEWS_DETAILS_STORE, SHARE_NOTICE_STORE: SHARE_NOTICE_STORE, VIEW_NAMES: VIEW_NAMES, VIEWS_INTERVAL_MS: VIEWS_INTERVAL_MS, VIEWS_STALE_S: VIEWS_STALE_S,
     VIEWS_TITLE: VIEWS_TITLE, VIEWS_DISCLOSURE: VIEWS_DISCLOSURE, VIEWS_NOT_ALLOWED_TEXT: VIEWS_NOT_ALLOWED_TEXT, VIEWS_OFF_ROW: VIEWS_OFF_ROW, SHARE_NOTICE_TEXT: SHARE_NOTICE_TEXT,
     factionDataNote: factionDataNote, FACTION_NOTE_PARTS_END: FACTION_NOTE_PARTS_END, FACTION_NOTE_CARS_END: FACTION_NOTE_CARS_END,
+    factionNoteCarsEnd: factionNoteCarsEnd, FACTION_NOTE_CARS_END_RECORDS: FACTION_NOTE_CARS_END_RECORDS, FACTION_NOTE_CARS_END_MIXED: FACTION_NOTE_CARS_END_MIXED,
+    createRecordsReader: createRecordsReader, recordsForDecision: recordsForDecision, recordsReadStore: recordsReadStore, recordsFreshIds: recordsFreshIds,
+    RECORDS_STORE: RECORDS_STORE, RECORDS_REFRESH_MS: RECORDS_REFRESH_MS, RECORDS_USE_MAX_MS: RECORDS_USE_MAX_MS, RECORDS_RETRY_MS: RECORDS_RETRY_MS,
     decideTrack: decideTrack, decisionData: decisionData, classesFrom: classesFrom, highestClass: highestClass, settingsReadChase: settingsReadChase, settingsSetChase: settingsSetChase,
     changeAnswerRows: changeAnswerRows, listAnswerRows: listAnswerRows, listSourceLines: listSourceLines, partsAnswer: partsAnswer, SETTINGS_STORE: SETTINGS_STORE,
     CHASE_TITLE: CHASE_TITLE, CHASE_TEXT: CHASE_TEXT, CODE_LEGEND: CODE_LEGEND, decideSlower: decideSlower,
