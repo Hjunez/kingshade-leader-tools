@@ -301,7 +301,7 @@
   .dot.idle { background: #c9922f; }
   .dot.offline { background: var(--faint); }
 
-  .welcome input[type="password"], .welcome select {
+  .welcome input[type="password"], .welcome input.ks-key-masked, .welcome select {
     font-family: var(--mono);
     font-size: 14px;
     color: var(--ink);
@@ -544,6 +544,9 @@
   .ebx-wcell.ebx-l3 { background: color-mix(in srgb, var(--accent) 50%, var(--surface-2)); }
   .ebx-wcell.ebx-l4 { background: var(--accent); color: var(--accent-ink); }
   .ebx-whour { height: 16px; font-family: var(--mono); font-size: 11px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: visible; }
+  /* key fields: plain text fields masked with CSS, so the browser password manager leaves them alone */
+  .ks-key-masked { -webkit-text-security: disc; }
+  .ks-key-masked::placeholder { -webkit-text-security: none; }
 </style>
 </head>
 <body>
@@ -564,7 +567,7 @@
     <!-- no key yet -->
     <div class="line" id="connectLine">
       <label class="sr" for="wKey" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Torn API key</label>
-      <input type="password" id="wKey" autocomplete="off" spellcheck="false" placeholder="Paste your Torn key to sign in">
+      <input type="text" class="ks-key-masked" id="wKey" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" placeholder="Paste your Torn key to sign in">
       <button type="button" class="mini primary" id="wConnect">Sign in</button>
     </div>
 
@@ -775,6 +778,20 @@
 <script>
 (function () {
   'use strict';
+  // key fields: the browser password manager only handles type="password", so the key fields are text fields
+  // masked by the .ks-key-masked CSS class (state: class present = hidden).
+  var KEY_MASK_CSS = !!(window.CSS && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc'));
+  function keyFieldMask(input, masked) {
+    input.classList.toggle('ks-key-masked', masked);
+    if (!KEY_MASK_CSS) input.type = masked ? 'password' : 'text';
+  }
+  // key fields: without CSS masking the key fields go back to type="password" with autocomplete="new-password".
+  if (!KEY_MASK_CSS) {
+    Array.prototype.forEach.call(document.querySelectorAll('input.ks-key-masked'), function (input) {
+      input.type = 'password';
+      input.setAttribute('autocomplete', 'new-password');
+    });
+  }
 
   // EVENT_API: adressen ar nu den skarpa Cloudflare-adressen. Staging-
   // adressen (the staging worker's own address) ar

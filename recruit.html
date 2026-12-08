@@ -222,7 +222,7 @@
   }
   textarea { resize: vertical; line-height: 1.4; }
   input[disabled] { opacity: .6; }
-  .row input[type="password"] { flex: 1 1 200px; width: auto; }
+  .row input[type="password"], .row input.ks-key-masked { flex: 1 1 200px; width: auto; }
 
   .field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 14px 16px; }
   .check { display: flex; align-items: center; gap: 8px; font-size: 14px; padding-top: 4px; }
@@ -323,6 +323,9 @@
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; }
   }
+  /* key fields: plain text fields masked with CSS, so the browser password manager leaves them alone */
+  .ks-key-masked { -webkit-text-security: disc; }
+  .ks-key-masked::placeholder { -webkit-text-security: none; }
 </style>
 </head>
 <body>
@@ -345,7 +348,7 @@
     <div class="field">
       <label class="lbl" for="leaderKey">Leader Tools key</label>
       <div class="row" id="leaderKeyIn">
-        <input type="password" id="leaderKey" autocomplete="off" spellcheck="false" placeholder="Paste your Torn key to sign in">
+        <input type="text" class="ks-key-masked" id="leaderKey" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" placeholder="Paste your Torn key to sign in">
         <button type="button" class="mini" id="toggleLeaderKey" aria-pressed="false">Show</button>
         <button type="button" class="mini primary" id="signIn">Sign in</button>
       </div>
@@ -358,7 +361,7 @@
     <div class="field split">
       <label class="lbl" for="rfKey">Recruit Finder key (optional)</label>
       <div class="row" id="rfKeyIn">
-        <input type="password" id="rfKey" autocomplete="off" spellcheck="false" placeholder="Paste a separate key">
+        <input type="text" class="ks-key-masked" id="rfKey" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" placeholder="Paste a separate key">
         <button type="button" class="mini" id="saveRfKey">Save key</button>
       </div>
       <div class="row" id="rfKeySaved" hidden>
@@ -376,7 +379,7 @@
     <div class="field split">
       <label class="lbl" for="ffKey">FFScouter key (optional)</label>
       <div class="row" id="ffKeyRow">
-        <input type="password" id="ffKey" autocomplete="off" spellcheck="false" placeholder="Paste your own FFScouter key">
+        <input type="text" class="ks-key-masked" id="ffKey" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" placeholder="Paste your own FFScouter key">
         <button type="button" class="mini" id="toggleFfKey" aria-pressed="false">Show</button>
         <button type="button" class="mini link" id="forgetFfKey">Forget FFScouter key</button>
       </div>
@@ -582,6 +585,20 @@
 <script>
 (function () {
   'use strict';
+  // key fields: the browser password manager only handles type="password", so the key fields are text fields
+  // masked by the .ks-key-masked CSS class (state: class present = hidden).
+  var KEY_MASK_CSS = !!(window.CSS && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc'));
+  function keyFieldMask(input, masked) {
+    input.classList.toggle('ks-key-masked', masked);
+    if (!KEY_MASK_CSS) input.type = masked ? 'password' : 'text';
+  }
+  // key fields: without CSS masking the key fields go back to type="password" with autocomplete="new-password".
+  if (!KEY_MASK_CSS) {
+    Array.prototype.forEach.call(document.querySelectorAll('input.ks-key-masked'), function (input) {
+      input.type = 'password';
+      input.setAttribute('autocomplete', 'new-password');
+    });
+  }
 
   // One instance per page, whatever loads this script twice.
   if (window.__ksRecruitFinder) return;
@@ -2842,8 +2859,8 @@
   $('removeRfKey').addEventListener('click', function () { forget('recruit'); });
   $('toggleLeaderKey').addEventListener('click', function () {
     var input = $('leaderKey');
-    var showing = input.type === 'text';
-    input.type = showing ? 'password' : 'text';
+    var showing = !input.classList.contains('ks-key-masked');
+    keyFieldMask(input, showing);
     $('toggleLeaderKey').textContent = showing ? 'Show' : 'Hide';
     $('toggleLeaderKey').setAttribute('aria-pressed', String(!showing));
   });
@@ -2886,8 +2903,8 @@
   $('ffKey').addEventListener('keydown', function (event) { if (event.key === 'Enter') saveFfKey(); });
   $('toggleFfKey').addEventListener('click', function () {
     var input = $('ffKey');
-    var showing = input.type === 'text';
-    input.type = showing ? 'password' : 'text';
+    var showing = !input.classList.contains('ks-key-masked');
+    keyFieldMask(input, showing);
     $('toggleFfKey').textContent = showing ? 'Show' : 'Hide';
     $('toggleFfKey').setAttribute('aria-pressed', String(!showing));
   });

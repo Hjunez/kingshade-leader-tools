@@ -226,6 +226,9 @@
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  /* key fields: plain text fields masked with CSS, so the browser password manager leaves them alone */
+  .ks-key-masked { -webkit-text-security: disc; }
+  .ks-key-masked::placeholder { -webkit-text-security: none; }
 </style>
 </head>
 <body>
@@ -251,7 +254,7 @@
       <div>
         <label class="lbl" for="apiKey">Torn Custom API Key</label>
         <div class="toolbar">
-          <input type="password" id="apiKey" class="grow" autocomplete="off" spellcheck="false"
+          <input type="text" id="apiKey" class="grow ks-key-masked" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true"
                  placeholder="Paste your key">
           <button type="button" class="btn" id="toggleKey" aria-pressed="false">Show</button>
           <button type="button" class="btn primary" id="runBtn">Run audit</button>
@@ -260,7 +263,7 @@
       </div>
       <div>
         <label class="lbl" for="itemKey">Item details key (optional)</label>
-        <input type="password" id="itemKey" autocomplete="off" spellcheck="false"
+        <input type="text" class="ks-key-masked" id="itemKey" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true"
                placeholder="Only needed if your key cannot read rarity">
       </div>
       <p class="msg err" id="errorBox" role="alert" hidden></p>
@@ -416,6 +419,20 @@
 <script>
   (function () {
     'use strict';
+    // key fields: the browser password manager only handles type="password", so the key fields are text fields
+    // masked by the .ks-key-masked CSS class (state: class present = hidden).
+    var KEY_MASK_CSS = !!(window.CSS && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc'));
+    function keyFieldMask(input, masked) {
+      input.classList.toggle('ks-key-masked', masked);
+      if (!KEY_MASK_CSS) input.type = masked ? 'password' : 'text';
+    }
+    // key fields: without CSS masking the key fields go back to type="password" with autocomplete="new-password".
+    if (!KEY_MASK_CSS) {
+      Array.prototype.forEach.call(document.querySelectorAll('input.ks-key-masked'), function (input) {
+        input.type = 'password';
+        input.setAttribute('autocomplete', 'new-password');
+      });
+    }
 
     var KEY_STORE = 'ks-leader-board-key';
     var ITEM_KEY_STORE = 'ks-leader-board-itemkey';
@@ -1615,8 +1632,8 @@
     }
 
     el.toggleKey.addEventListener('click', function () {
-      var showing = el.apiKey.type === 'text';
-      el.apiKey.type = showing ? 'password' : 'text';
+      var showing = !el.apiKey.classList.contains('ks-key-masked');
+      keyFieldMask(el.apiKey, showing);
       el.toggleKey.textContent = showing ? 'Show' : 'Hide';
       el.toggleKey.setAttribute('aria-pressed', String(!showing));
     });

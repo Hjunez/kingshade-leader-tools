@@ -200,6 +200,9 @@
     .target-table.has-bars [data-column="name"], .danger-table.has-bars [data-column="name"] { width: 224px; }
     .danger-table.has-bars [data-column="reach"] { width: 224px; }
   }
+  /* key fields: plain text fields masked with CSS, so the browser password manager leaves them alone */
+  .ks-key-masked { -webkit-text-security: disc; }
+  .ks-key-masked::placeholder { -webkit-text-security: none; }
 </style>
 </head>
 <body>
@@ -219,7 +222,7 @@
       <div>
         <label for="apiKey">Your Torn API key</label>
         <div class="key-entry">
-          <input id="apiKey" type="password" autocomplete="off" spellcheck="false" aria-describedby="keyError">
+          <input id="apiKey" type="text" class="ks-key-masked" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" aria-describedby="keyError">
           <button id="toggleKey" type="button" aria-pressed="false" aria-label="Show Torn key">Show</button>
         </div>
         <p id="keyError" class="field-error" role="status" hidden></p>
@@ -229,7 +232,7 @@
       <div>
         <label for="ffKey">Your FFScouter API key</label>
         <div class="key-entry">
-          <input id="ffKey" type="password" autocomplete="off" spellcheck="false" aria-describedby="ffError">
+          <input id="ffKey" type="text" class="ks-key-masked" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" aria-describedby="ffError">
           <button id="toggleFfKey" type="button" aria-pressed="false" aria-label="Show FFScouter key">Show</button>
         </div>
         <p id="ffError" class="field-error" role="status" hidden></p>
@@ -321,6 +324,20 @@
 <script>
 (function () {
   'use strict';
+  // key fields: the browser password manager only handles type="password", so the key fields are text fields
+  // masked by the .ks-key-masked CSS class (state: class present = hidden).
+  var KEY_MASK_CSS = !!(window.CSS && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc'));
+  function keyFieldMask(input, masked) {
+    input.classList.toggle('ks-key-masked', masked);
+    if (!KEY_MASK_CSS) input.type = masked ? 'password' : 'text';
+  }
+  // key fields: without CSS masking the key fields go back to type="password" with autocomplete="new-password".
+  if (!KEY_MASK_CSS) {
+    Array.prototype.forEach.call(document.querySelectorAll('input.ks-key-masked'), function (input) {
+      input.type = 'password';
+      input.setAttribute('autocomplete', 'new-password');
+    });
+  }
   const FACTION_ID = 48039;
   const FF_WINDOW_MIN = 2.00;
   const FF_WINDOW_MAX = 3.40;
@@ -1182,7 +1199,7 @@
     else say(el.ffError, 'That does not look like an FFScouter key (16 letters and digits). Nothing was sent.');
   }
   function toggle(field, button, label) {
-    const showing = field.type === 'text'; field.type = showing ? 'password' : 'text';
+    const showing = !field.classList.contains('ks-key-masked'); keyFieldMask(field, showing);
     button.textContent = showing ? 'Show' : 'Hide'; button.setAttribute('aria-pressed', String(!showing));
     button.setAttribute('aria-label', (showing ? 'Show ' : 'Hide ') + label);
   }

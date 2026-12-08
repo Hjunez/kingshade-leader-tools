@@ -251,6 +251,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+  /* key fields: plain text fields masked with CSS, so the browser password manager leaves them alone */
+  .ks-key-masked { -webkit-text-security: disc; }
+  .ks-key-masked::placeholder { -webkit-text-security: none; }
 </style>
 </head>
 <body>
@@ -276,7 +279,7 @@
       <div id="signedOut">
         <label class="lbl" for="apiKey">Torn Custom API Key</label>
         <div class="toolbar">
-          <input type="password" id="apiKey" class="grow" autocomplete="off" spellcheck="false"
+          <input type="text" id="apiKey" class="grow ks-key-masked" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true"
                  placeholder="Paste your key">
           <button type="button" class="btn" id="toggleKey" aria-pressed="false">Show</button>
           <button type="button" class="btn primary" id="signIn">Sign in</button>
@@ -480,6 +483,20 @@
 <script>
 (function () {
   'use strict';
+  // key fields: the browser password manager only handles type="password", so the key fields are text fields
+  // masked by the .ks-key-masked CSS class (state: class present = hidden).
+  var KEY_MASK_CSS = !!(window.CSS && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc'));
+  function keyFieldMask(input, masked) {
+    input.classList.toggle('ks-key-masked', masked);
+    if (!KEY_MASK_CSS) input.type = masked ? 'password' : 'text';
+  }
+  // key fields: without CSS masking the key fields go back to type="password" with autocomplete="new-password".
+  if (!KEY_MASK_CSS) {
+    Array.prototype.forEach.call(document.querySelectorAll('input.ks-key-masked'), function (input) {
+      input.type = 'password';
+      input.setAttribute('autocomplete', 'new-password');
+    });
+  }
 
   /* ================================================================
      Constants
@@ -2265,8 +2282,8 @@
 
   $('toggleKey').addEventListener('click', function () {
     var input = $('apiKey');
-    var showing = input.type === 'text';
-    input.type = showing ? 'password' : 'text';
+    var showing = !input.classList.contains('ks-key-masked');
+    keyFieldMask(input, showing);
     $('toggleKey').textContent = showing ? 'Show' : 'Hide';
     $('toggleKey').setAttribute('aria-pressed', String(!showing));
   });
