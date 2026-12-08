@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PDA TEST
 // @namespace    kingshade.torn
-// @version      2.5.1
+// @version      2.6.0
 // @description  Roster-local PDA presentation with v1.5.145 authority and shared-claim safety.
 // @author       Kingshade
 // @match        https://www.torn.com/factions.php*
@@ -15,6 +15,43 @@
 // ==/UserScript==
 
 /*
+ * 2.6.0 (2026-12-08): The two Torn checks before a claim are asked at the same time (was: one after the other)
+ * INCLUDES 2.5.1 (War Room row no longer says offline when nothing is wrong); 2.5.1 was reviewed but not published as a normal script.
+ * ONE MAIN CHANGE: when DIBS is pressed, the script asks Torn two things before it tells the KS server: whether
+ * your own war is LIVE (/v2/faction/wars) and what the target's status is (/v2/user/<id>/basic). Until now the
+ * second question was only sent after the first answer had come back, so the press paid for two whole round
+ * trips to Torn (about 330 ms on a PC, 0.8-0.9 s on a phone connection in the measurement of 2026-11-27). Now both
+ * are sent at once and the press waits for the slower of the two. War Room (the page) gets the same rule (R40).
+ * Name, namespace, update address and every storage name are those of 2.5.1. War Dibs PC and PDA share one
+ * version number (2.6.0 for both).
+ * FIXED
+ *   - A DIBS press waited for two Torn answers one after the other.
+ * CHANGED
+ *   - claimSharedTarget starts fetchOwnWars and verifyFreshTargetBasicForClaim together, with no await between
+ *     them, at the same place where fetchOwnWars started before (after the board check and, for low life, the
+ *     life-read slot). The wars answer is judged when it arrives (ownWarsFreshLive with the 5 s limit is run in
+ *     the wars call's own continuation), so a slow basic answer cannot turn a fresh wars answer into an old one.
+ *     The basic answer keeps its own time stamp. The press then waits until both have answered or failed.
+ *   - The verdict is taken in the same order and with the same words as before: a wars failure or a wars answer
+ *     that is not LIVE first ("fresh own faction wars did not confirm LIVE", also when the basic call failed or
+ *     says abroad), then a basic failure, then "target is in a hospital abroad" / "hospital place not confirmed" /
+ *     "fresh target basic verification failed", then the rest of the chain exactly as in 2.5.1.
+ * NOT CHANGED
+ *   - The DIBS rules, the 2:00 gate, the clock (getTornNowMs), the life queue and its timers, the low-life
+ *     rules (the third Torn call, the fresh life read, still comes after the two and is not parallel), the
+ *     board freshness check, one press = at most one claim, hospitalUntil, the claim request, the number of Torn
+ *     calls for a press that goes through (2; 3 for low life), every request, @connect, @grant, the name, the
+ *     update address, every storage name, every text and colour.
+ * KNOWN ISSUES
+ *   - When the wars answer says the war is not LIVE (or the call fails), the basic call has already been sent:
+ *     2 Torn calls for that press instead of 1.
+ *   - For low life the third call (the fresh life read) still waits for the first two (about 150-400 ms).
+ *   - As before, a press still stops with "target eligibility changed" when the wars answer is more than 5 s old
+ *     at the end of the chain (a basic answer more than 5 s after the wars answer).
+ * VERIFICATION
+ *   - Synthetic only (Chromium rig with stand-in Torn and KS services, delays per path). Not yet seen on the
+ *     phone. See RAPPORT_2.6.0.txt.
+ *
  * 2.5.1 (2026-12-07): The panel no longer says "War Room offline" while nothing is wrong (PDA only)
  * ONE MAIN CHANGE, display only: on 2026-12-05 the top line showed "War Room offline — DIBS unavailable" and the
  * War Room line "War Room: CHECKING…" for minutes after the war page was opened, while the War Room server was
@@ -967,8 +1004,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs",
-    version: "2.5.1",
-    instanceKey: "__ksTornWarDibsPdaV251Test",
+    version: "2.6.0",
+    instanceKey: "__ksTornWarDibsPdaV260Test",
     layerId: "ks-twd-pda-layer",
     rowHostPrefix: "ks-twd-pda-row-",
     panelId: "ks-twd-pda-panel",
@@ -6300,10 +6337,27 @@
         return;
       }
       if (!claimCreationCurrent()) return;
-      if (!(await fetchOwnWars({ force: true })) || !ownWarsFreshLive(CONFIG.ownWarsWriteMaxAgeMs)) {
-        throw new Error("fresh own faction wars did not confirm LIVE");
-      }
-      const targetProof = await verifyFreshTargetBasicForClaim(targetId, claimCreationCurrent);
+      // 2.6.0: the two Torn checks before the claim are asked at the same time (was: wars first, then the
+      // target's basic, one round trip after the other). Both are started here with no await between them;
+      // the wars answer is judged in its own continuation (ownWarsFreshLive measures the age of THAT answer,
+      // so a slow basic cannot make a fresh wars answer old); the basic answer stamps its own fetchedAt as
+      // before. Both promises have a handler from the start, so nothing is left unhandled. When both have
+      // answered, the verdict is taken in the old order with the old words: wars first, then basic.
+      // Both calls go through the script's own Torn budget (reserveTornRequest) as before.
+      const warsAsked = fetchOwnWars({ force: true }).then(
+        confirmed => ({ error: null, live: Boolean(confirmed) && ownWarsFreshLive(CONFIG.ownWarsWriteMaxAgeMs) }),
+        error => ({ error, live: false })
+      );
+      const basicAsked = verifyFreshTargetBasicForClaim(targetId, claimCreationCurrent).then(
+        proof => ({ error: null, proof }),
+        error => ({ error, proof: null })
+      );
+      const warsAnswer = await warsAsked;
+      const basicAnswer = await basicAsked;
+      if (warsAnswer.error) throw warsAnswer.error;
+      if (!warsAnswer.live) throw new Error("fresh own faction wars did not confirm LIVE");
+      if (basicAnswer.error) throw basicAnswer.error;
+      const targetProof = basicAnswer.proof;
       // 2.1.1: say why when Torn says the hospital is not at home.
       if (targetProof?.refusedPlace === HOSPITAL_PLACE.ABROAD) {
         if (claimCreationCurrent()) holdSharedWriteFailure("War Room: claim refused · target is in a hospital abroad");
