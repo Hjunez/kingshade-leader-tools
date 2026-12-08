@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Black Market PC
 // @namespace    kingshade.ks-black-market
-// @version      0.5.0
+// @version      0.5.1
 // @description  Travel advisor: the best runs abroad for every item sold abroad, and when to leave Torn to land right after a restock, for members of Politically Incorrect. Reads from the KS Black Market server and, for your cash, travel method and item slots, from the Torn page you have open. Never clicks, navigates or contacts Torn.
 // @author       Kingshade
 // @match        https://www.torn.com/*
@@ -15,7 +15,7 @@
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Black_Market_PC.user.js
 // ==/UserScript==
 /*
- * KS Black Market 0.5.0 (PC) — disclosure
+ * KS Black Market 0.5.1 (PC) — disclosure
  * What it does : your travel advisor. It lists the best runs abroad for every item sold abroad, not only drugs (best
  *                trips, sell abroad, bring home) for the travel method and the number of item slots you pick, strictly
  *                ordered by the profit you can expect per hour of flying. For goods you bring home it also says WHEN to
@@ -63,6 +63,10 @@
  * API key      : your own Torn key at access level Public is enough (no selections needed). It is used only for the
  *                faction membership check. If Torn rejects the key, or it does not belong to the faction, the saved
  *                key is removed and not tried again.
+ *
+ * CHANGELOG 0.5.1
+ * FIXED        : For a trip that both sells abroad and brings goods home, 'needs $X more' now counts the goods you buy in Torn first; it
+ *                showed only the cost of the goods you bring home.
  *
  * CHANGELOG 0.5.0
  * ADDED        : Day plan — a chain of flights from a start time to an end time, with the chance the stock is there at each landing.
@@ -147,7 +151,7 @@
  */
 (function () {
 'use strict';
-var KSBM_VERSION = '0.5.0';
+var KSBM_VERSION = '0.5.1';
 var KSBM_PLATFORM = 'PC';
 
 /* ================= KS Black Market — core (shared by PC and PDA) =================
@@ -714,6 +718,20 @@ var KSBM_CORE = (function () {
 
   function nameOfCountry(code) { return COUNTRY_NAMES.hasOwnProperty(code) ? COUNTRY_NAMES[code] : '?'; }
 
+  // The cash a trip needs when it leaves (0.5.1). Only an export: the goods bought in Torn. Only an import: the goods bought abroad. Both: the goods are bought
+  // in Torn first, sold abroad, and the import is paid abroad with what the sale gives, counted low (the profit q10, or the point value of a fixed price,
+  // plus the cost). Not known (no q10 and no point value): both costs added, rather too much than too little.
+  function tripCash(ex, im) {
+    if (!ex) return im ? im.cash_needed : 0;
+    if (!im) return ex.cash_needed;
+    var low = null;
+    if (ex.q && isNum(ex.q.q10)) low = ex.q.q10;
+    else if (isNum(ex.point)) low = ex.point;
+    if (low === null || !isNum(ex.cost)) return ex.cash_needed + im.cash_needed;
+    var revenueLow = ex.cost + low;
+    return ex.cash_needed + Math.max(0, im.cash_needed - Math.max(0, revenueLow));
+  }
+
   // One list entry. kind: export | import | trip. starred: the set of "<item>|<country>" the user starred (a trip is starred when
   // one of its legs is).
   function legStarred(leg, starred) { return !!leg && !!starred && starred[itemKey(leg.drug, leg.country)] === true; }
@@ -735,7 +753,7 @@ var KSBM_CORE = (function () {
       // thin market: you buy more than is listed near this price at home (an import, or the home leg of a trip)
       thin: isTrip ? !!(t.import && t.import.thin) : (kind === 'import' && e.thin === true),
       depth: isTrip ? (t.import ? t.import.depth10 : null) : (kind === 'import' ? e.depth10 : null),
-      cashNeeded: isTrip ? (t.import ? t.import.cash_needed : (t.export ? t.export.cash_needed : 0)) : e.cash_needed
+      cashNeeded: isTrip ? tripCash(t.export, t.import) : e.cash_needed
     };
   }
 
@@ -1131,7 +1149,7 @@ var KSBM_CORE = (function () {
         var ex = c.expValue > 0 ? c.expPick.e : null;
         out.push({ country: c.code, depart: depart, landing: landing, home: depart + c.min * 120, minutes: c.min,
           export: ex, import: im, pStock: c.pStk[k], importReachFrom: c.reach[k], value: c.val[k],
-          cashNeeded: im ? im.cash_needed : (ex ? ex.cash_needed : 0) });
+          cashNeeded: tripCash(ex, im) });
         k += c.min;
       }
       return out;
@@ -1495,7 +1513,7 @@ var KSBM_CORE = (function () {
     timeMark: timeMark, chooseFromCurve: chooseFromCurve, chanceOf: chanceOf, sanitizeRestock: sanitizeRestock,
     clockOffsetS: clockOffsetS, serverNowS: serverNowS, fmtTct: fmtTct, fmtChance: fmtChance, fmtPerHour: fmtPerHour, fmtSellRate: fmtSellRate,
     LIST_MAX: LIST_MAX, UNKNOWN_MAX: UNKNOWN_MAX, HIDE_P: HIDE_P, SURE_P: SURE_P,
-    rowView: rowView, detailLines: detailLines, legendFor: legendFor, SORT_HELP: SORT_HELP, perTrip: perTrip, UNKNOWN_GROUP_TITLE: UNKNOWN_GROUP_TITLE, FIXED_PROFIT: FIXED_PROFIT,
+    tripCash: tripCash, rowView: rowView, detailLines: detailLines, legendFor: legendFor, SORT_HELP: SORT_HELP, perTrip: perTrip, UNKNOWN_GROUP_TITLE: UNKNOWN_GROUP_TITLE, FIXED_PROFIT: FIXED_PROFIT,
     FIXED_LOSS: FIXED_LOSS,
     clampSeats: clampSeats, validMethod: validMethod, buildView: buildView,
     canTakeAbroad: canTakeAbroad, EMPTY_TEXT: EMPTY_TEXT, sideBox: sideBox, sideName: sideName, fmtCompact3: fmtCompact3, fmtPerHour3: fmtPerHour3, makeCache: makeCache, readCache: readCache, CACHE_V: CACHE_V, SIDE_ROWS: SIDE_ROWS, SIDE_SIGN_IN: SIDE_SIGN_IN, SIDE_CHECKING: SIDE_CHECKING, SIDE_OFFLINE: SIDE_OFFLINE, SIDE_STALE: SIDE_STALE,
