@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Racing Lab
 // @namespace    https://github.com/Hjunez/kingshade-leader-tools
-// @version      0.7.6
+// @version      0.7.8
 // @description  Shows the value of each racing part for the car and track you choose, on the Parts & Modifications page of Torn. Display only on the page. Two optional switches, both off until you switch them on: share your own races and cars with Kingshade, and show real race results from the KS server on Change car.
 // @author       Kingshade [4295791]
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Racing_Lab_PC.user.js
@@ -3015,7 +3015,7 @@ const KSRL = (function () {
 })();
 
 /* ksrl-parts BEGIN - pure logic, no DOM, runs in Node the same way as the engine */
-const SCRIPT_VERSION = '0.7.6';
+const SCRIPT_VERSION = '0.7.8';
 // Claude choice 2026-11-09 (TUNE-LIMIT 2026-10-08: ratio/turbo differences of 0.2-0.5 % do not show in real races). Change only on owner decision.
 const EQUAL_WITHIN_PCT = 0.5;
 // 0.6.0: open for every member of faction 48039. Kingshade, Cheese and Schosetta are let in, with no extra call; anyone else is checked once with
@@ -4769,28 +4769,132 @@ function viewsCheckAnswer(json, ownId) {
   return out;
 }
 
-// The stored copy of the last answer: bound to the Torn ID, every view checked again (what is in storage is not trusted). null = none or not valid (and then removed).
-function viewsReadCache(gm, ownId, nowMs) {
+// 0.7.8: Torn PDA keeps no script value over about 10-50 KB and says nothing when it does not (measured 2026-12-11 with KS PDA Storage Test: 10 KB kept, 50 KB and more read back empty, no error).
+// The answer of the KS server (about 190 KB) is therefore stored in parts of at most VIEWS_PART_MAX characters: ksrl.v1.views.part.0 ... part.N-1 and, written LAST, the index ksrl.v1.views.idx
+// { schemaVersion: 1, parts, length, sum, writtenAt }. A write that is cut short has no index, so it never looks whole. What is stored is always read back before it is trusted.
+// ksrl.v1.views (the single value of 0.7.7 and older, which a PC keeps) is read once, written again in parts and removed when the parts have been read back whole.
+const VIEWS_IDX_STORE = 'ksrl.v1.views.idx';
+const VIEWS_PART_PREFIX = 'ksrl.v1.views.part.';
+const VIEWS_PART_MAX = 8000;
+const VIEWS_PARTS_MAX = 200;
+function viewsPartKey(i) { return VIEWS_PART_PREFIX + i; }
+// A simple checksum (FNV-1a over the UTF-16 units of the text): it only has to tell a part that came back wrong from one that came back right.
+function viewsSum(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h >>> 0;
+}
+// The text in pieces of at most VIEWS_PART_MAX characters; a piece never ends in the middle of a surrogate pair.
+function viewsSplit(text) {
+  const parts = [];
+  let at = 0;
+  while (at < text.length) {
+    let end = Math.min(text.length, at + VIEWS_PART_MAX);
+    if (end < text.length) { const c = text.charCodeAt(end - 1); if (c >= 0xD800 && c <= 0xDBFF) end--; }
+    parts.push(text.slice(at, end));
+    at = end;
+  }
+  return parts;
+}
+function viewsGmGet(gm, k) { try { const v = gm.get(k, null); return v === undefined ? null : v; } catch (e) { return null; } }
+function viewsGmDel(gm, k) { try { gm.del(k); } catch (e) { /* a value that cannot be removed is left; the next write replaces it */ } }
+function viewsReadIndex(gm) {
+  const v = viewsGmGet(gm, VIEWS_IDX_STORE);
+  if (!isPlainObject(v) || v.schemaVersion !== 1 || !Number.isInteger(v.parts) || v.parts < 1 || v.parts > VIEWS_PARTS_MAX || !Number.isInteger(v.length) || v.length < 1 || !Number.isInteger(v.sum) || v.sum < 0) return null;
+  return v;
+}
+// The stored text put together and checked (every part there, the length and the sum right). null = none or not whole. No side effects.
+function viewsReadText(gm) {
+  const idx = viewsReadIndex(gm);
+  if (idx === null) return null;
+  const chunks = [];
+  for (let i = 0; i < idx.parts; i++) {
+    const p = viewsGmGet(gm, viewsPartKey(i));
+    if (typeof p !== 'string' || p.length === 0 || p.length > VIEWS_PART_MAX) return null;
+    chunks.push(p);
+  }
+  const text = chunks.join('');
+  if (text.length !== idx.length || viewsSum(text) !== idx.sum) return null;
+  return text;
+}
+// The index and all parts that can be found (the index says how many; after it, parts are removed while they are there: what a cut-short write left).
+function viewsStoreClearNew(gm) {
+  const idx = viewsReadIndex(gm);
+  viewsGmDel(gm, VIEWS_IDX_STORE);
+  const n = idx === null ? 0 : idx.parts;
+  for (let i = 0; i < n; i++) viewsGmDel(gm, viewsPartKey(i));
+  for (let i = n; i < VIEWS_PARTS_MAX && viewsGmGet(gm, viewsPartKey(i)) !== null; i++) viewsGmDel(gm, viewsPartKey(i));
+}
+// Everything of the stored answer: the old single value, the index and all parts.
+function viewsStoreClear(gm) { viewsGmDel(gm, VIEWS_CACHE_STORE); viewsStoreClearNew(gm); }
+// Writes the record in parts and reads it back at once. true = it came back whole (and the old single value is removed then, not before); false = it did not (the parts are removed again, nothing throws).
+function viewsStoreRecord(gm, rec, nowMs) {
+  let text = null;
+  try { text = JSON.stringify(rec); } catch (e) { return false; }
+  if (typeof text !== 'string' || text.length === 0) return false;
+  const was = viewsReadIndex(gm);
+  const parts = viewsSplit(text);
+  if (parts.length > VIEWS_PARTS_MAX) return false;
+  let ok = false;
+  try {
+    viewsGmDel(gm, VIEWS_IDX_STORE);            // while the parts are written there is no index: a write that is cut short never looks whole
+    for (let i = 0; i < parts.length; i++) gm.set(viewsPartKey(i), parts[i]);
+    gm.set(VIEWS_IDX_STORE, { schemaVersion: 1, parts: parts.length, length: text.length, sum: viewsSum(text), writtenAt: nowMs });     // the index LAST
+    for (let i = parts.length; i < Math.max(was === null ? 0 : was.parts, parts.length); i++) viewsGmDel(gm, viewsPartKey(i));          // parts of an earlier, longer answer
+    for (let i = parts.length; i < VIEWS_PARTS_MAX && viewsGmGet(gm, viewsPartKey(i)) !== null; i++) viewsGmDel(gm, viewsPartKey(i));
+    ok = viewsReadText(gm) === text;            // read back: what was written is what comes back
+  } catch (e) { ok = false; }
+  if (!ok) { viewsStoreClearNew(gm); return false; }
+  viewsGmDel(gm, VIEWS_CACHE_STORE);            // the single value of 0.7.7 goes only now that the parts have been read back
+  return true;
+}
+// The stored record as it was written (parts put together and parsed); null = none. Whatever is not whole is removed (index and parts). Not checked against a player: viewsCheckRecord does that.
+function viewsLoadStored(gm) {
+  const idx = viewsGmGet(gm, VIEWS_IDX_STORE);
+  if (idx === null) return null;
+  const text = viewsReadText(gm);
   let rec = null;
-  try { rec = gm.get(VIEWS_CACHE_STORE, null); } catch (e) { rec = null; }
-  if (rec === null || rec === undefined) return null;
-  const drop = function () { gm.del(VIEWS_CACHE_STORE); return null; };
-  if (!isPlainObject(rec) || rec.schemaVersion !== 1 || rec.source !== 'views/get' || rec.tornId !== ownId || !Number.isFinite(rec.fetchedAt) || rec.fetchedAt > nowMs + 60000) return drop();
-  if (!isPlainObject(rec.views) || !isPlainObject(rec.missing) || !isPlainObject(rec.bad)) return drop();
+  if (text !== null) { try { rec = JSON.parse(text); } catch (e) { rec = null; } }
+  if (!isPlainObject(rec)) { viewsStoreClearNew(gm); return null; }
+  return rec;
+}
+
+// A record (stored or kept in memory) checked against the player: bound to the Torn ID, every view checked again (what is in storage is not trusted). null = not valid.
+function viewsCheckRecord(rec, ownId, nowMs) {
+  if (!isPlainObject(rec) || rec.schemaVersion !== 1 || rec.source !== 'views/get' || rec.tornId !== ownId || !Number.isFinite(rec.fetchedAt) || rec.fetchedAt > nowMs + 60000) return null;
+  if (!isPlainObject(rec.views) || !isPlainObject(rec.missing) || !isPlainObject(rec.bad)) return null;
   const out = { fetchedAt: rec.fetchedAt, views: {}, missing: {}, bad: {} };
   for (const name of VIEW_NAMES) {
     const sv = rec.views[name];
     if (sv !== undefined) {
-      if (!isPlainObject(sv) || sv.schemaVersion !== 1 || sv.source !== 'views/get' || !Number.isFinite(sv.fetchedAt) || sv.fetchedAt > nowMs + 60000) return drop();
+      if (!isPlainObject(sv) || sv.schemaVersion !== 1 || sv.source !== 'views/get' || !Number.isFinite(sv.fetchedAt) || sv.fetchedAt > nowMs + 60000) return null;
       const c = viewsCheckView(name, sv, ownId);
-      if (!c.ok) return drop();
+      if (!c.ok) return null;
       out.views[name] = Object.assign({}, c.view, { fetchedAt: sv.fetchedAt });
     } else if (typeof rec.missing[name] === 'string') out.missing[name] = rec.missing[name];
     else if (rec.bad[name] === 'schema' || rec.bad[name] === 'shape') out.bad[name] = rec.bad[name];
-    else return drop();
+    else return null;
   }
   return out;
 }
+// The migration of the single value is tried once per page load and storage object (a storage that keeps nothing is not written to again at every redraw).
+const viewsMigrationTried = new WeakSet();
+// The stored copy of the last answer: in parts (0.7.8), or the single value of 0.7.7 (read, then written in parts). null = none or not valid (and then removed).
+function viewsReadCache(gm, ownId, nowMs) {
+  const rec = viewsLoadStored(gm);
+  if (rec !== null) {
+    const out = viewsCheckRecord(rec, ownId, nowMs);
+    if (out === null) { viewsStoreClear(gm); return null; }
+    return out;
+  }
+  const old = viewsGmGet(gm, VIEWS_CACHE_STORE);
+  if (old === null) return null;
+  const out = viewsCheckRecord(old, ownId, nowMs);
+  if (out === null) { viewsStoreClear(gm); return null; }
+  if (!viewsMigrationTried.has(gm)) { viewsMigrationTried.add(gm); viewsStoreRecord(gm, old, nowMs); }
+  return out;
+}
+// -> { rec, saved }: the record that was made, and whether it was stored and read back. saved = false: the caller keeps rec in memory for this page.
 function viewsWriteCache(gm, ownId, nowMs, answer, old) {
   const rec = { schemaVersion: 1, source: 'views/get', tornId: ownId, fetchedAt: nowMs, views: {}, missing: {}, bad: {} };
   for (const name of VIEW_NAMES) {
@@ -4803,7 +4907,7 @@ function viewsWriteCache(gm, ownId, nowMs, answer, old) {
     else if (answer.missing[name] !== undefined) rec.missing[name] = answer.missing[name];
     else rec.bad[name] = answer.bad[name] || 'shape';
   }
-  gm.set(VIEWS_CACHE_STORE, rec);
+  return { rec: rec, saved: viewsStoreRecord(gm, rec, nowMs) };
 }
 
 // deps: gm, now(), logger, ks (createKsServer), getKey() -> string|null, getOwnId() -> integer|null, visible(), captcha()
@@ -4817,19 +4921,31 @@ function createViewsReader(deps) {
   let activeGen = -1;
   let nextAllowedMs = 0;
   let last = null;       // the result of the last round that was not a success: { kind, text, link }
+  let lastRead = null;   // 0.7.7: the last round that really tried to read (success or not): { ok, tag, at, saved } - only the kind, the HTTP code and the time, never text from the server (0.7.8: saved = false when the answer could not be stored)
+  let mem = null;        // 0.7.8: the answer of this page load when the storage did not keep it (Torn PDA): { ownId, rec }. Same rules as the stored copy: the Torn ID, 12 h STALE, gone with a new key, Remove key and the switch off.
 
   function notify() { for (const f of listeners) { try { f(); } catch (e) { /* a broken listener never stops the reading */ } } }
   function out(kind, text, delayMs, link) { return { kind: kind, text: text, delayMs: delayMs, link: link || null }; }
   function sw() { return viewsReadSwitch(gm); }
   function isEnabled() { return sw().enabled; }
   function setLast(o) { last = o.kind === 'OK' ? null : o; notify(); }
+  // The stored answer, or (when the storage keeps none) the copy in memory of this page load; both are checked against the player.
+  function cacheFor(own) {
+    const stored = viewsReadCache(gm, own, nowFn());
+    if (stored !== null) return stored;
+    if (mem !== null && mem.ownId === own) { const m = viewsCheckRecord(mem.rec, own, nowFn()); if (m !== null) return m; }
+    mem = null;
+    return null;
+  }
 
   function setEnabled(on) {
     gen++;                                   // a round in flight is dropped: its answer is not used
     nextAllowedMs = 0;
     last = null;
+    lastRead = null;
+    mem = null;
     if (on === true) gm.set(VIEWS_SWITCH_STORE, { schemaVersion: 1, enabled: true, stop: null });
-    else { gm.set(VIEWS_SWITCH_STORE, viewsEmptySwitch()); gm.del(VIEWS_CACHE_STORE); viewsDetailsReset(gm); }   // switched off: what was read is thrown away, the folding choice too
+    else { gm.set(VIEWS_SWITCH_STORE, viewsEmptySwitch()); viewsStoreClear(gm); viewsDetailsReset(gm); }   // switched off: what was read is thrown away, the folding choice too
     notify();
   }
   function cancel() { gen++; }
@@ -4838,18 +4954,20 @@ function createViewsReader(deps) {
     gen++;
     const s = sw();
     if (s.stop) gm.set(VIEWS_SWITCH_STORE, { schemaVersion: 1, enabled: s.enabled, stop: null });
-    gm.del(VIEWS_CACHE_STORE);
+    viewsStoreClear(gm);
+    mem = null;
     nextAllowedMs = 0;
     last = null;
+    lastRead = null;
     notify();
   }
-  function clearAll() { gen++; gm.del(VIEWS_SWITCH_STORE); gm.del(VIEWS_CACHE_STORE); viewsDetailsReset(gm); nextAllowedMs = 0; last = null; notify(); }
+  function clearAll() { gen++; gm.del(VIEWS_SWITCH_STORE); viewsStoreClear(gm); mem = null; viewsDetailsReset(gm); nextAllowedMs = 0; last = null; lastRead = null; notify(); }
 
   // What the panel needs: the switch, whether a read is running, the last problem, and the stored answer (checked, bound to this player).
   function snapshot() {
     const s = sw();
     const own = deps.getOwnId();
-    return { enabled: s.enabled, stop: s.stop, running: activeGen === gen && activeGen !== -1, last: last, cache: s.enabled && own !== null ? viewsReadCache(gm, own, nowFn()) : null, ownId: own };
+    return { enabled: s.enabled, stop: s.stop, running: activeGen === gen && activeGen !== -1, last: last, lastRead: lastRead, cache: s.enabled && own !== null ? cacheFor(own) : null, ownId: own };
   }
 
   const waitMs = function (j) {
@@ -4864,12 +4982,14 @@ function createViewsReader(deps) {
     return out('STOPPED', text, VIEWS_INTERVAL_MS);
   }
   // The answer of the server to a call that did not succeed -> the result of the round.
-  function failFromServer(r, what) {
+  function failFromServer(r, what) { const o = failFromServer1(r, what); o.http = r.status; return o; }      // 0.7.7: the HTTP code (0 = no answer) is kept for the line "Last read"
+  function failFromServer1(r, what) {
     const j = isPlainObject(r.json) ? r.json : null;
     const err = j && typeof j.error === 'string' ? j.error : '';
     if (r.status === 403 && err === 'not_allowed') {
       gm.set(VIEWS_SWITCH_STORE, viewsEmptySwitch());
-      gm.del(VIEWS_CACHE_STORE);
+      viewsStoreClear(gm);
+      mem = null;
       ks.dropSession();
       return out('DENIED', VIEWS_NOT_ALLOWED_TEXT, VIEWS_INTERVAL_MS);
     }
@@ -4896,8 +5016,12 @@ function createViewsReader(deps) {
       if (r.status === 200) {
         const ans = viewsCheckAnswer(r.json, own);
         if (!ans.ok) return out('UNKNOWN', 'UNKNOWN: the KS server answered the read in a way this script does not know.', VIEWS_INTERVAL_MS);
-        viewsWriteCache(gm, own, nowFn(), ans, viewsReadCache(gm, own, nowFn()));
-        return out('OK', '', VIEWS_INTERVAL_MS);
+        // 0.7.8: stored in parts and read back at once; when it does not come back (Torn PDA keeps nothing big) the answer is kept in memory for this page load
+        const w = viewsWriteCache(gm, own, nowFn(), ans, cacheFor(own));
+        mem = w.saved ? null : { ownId: own, rec: JSON.parse(JSON.stringify(w.rec)) };
+        const ok = out('OK', '', VIEWS_INTERVAL_MS);
+        ok.saved = w.saved;
+        return ok;
       }
       return failFromServer(r, 'read');
     }
@@ -4917,7 +5041,7 @@ function createViewsReader(deps) {
     if (typeof key !== 'string' || key === '') return out('NOKEY', '', VIEWS_INTERVAL_MS);
     const own = deps.getOwnId();
     if (own === null) { const o = out('CHECKING', 'CHECKING: waiting for your Torn ID.', 5000); setLast(o); return o; }
-    const cache = viewsReadCache(gm, own, nowFn());
+    const cache = cacheFor(own);
     if (cache && nowFn() - cache.fetchedAt < VIEWS_INTERVAL_MS) return out('CACHED', '', VIEWS_INTERVAL_MS - (nowFn() - cache.fetchedAt));
     if (nowFn() < nextAllowedMs && !force) return out('THROTTLED', '', Math.max(1000, nextAllowedMs - nowFn()));
     logger.addSecret(key);
@@ -4931,6 +5055,8 @@ function createViewsReader(deps) {
     finally { if (activeGen === myGen) activeGen = -1; }
     if (result.kind === 'ABORT') { notify(); return result; }
     nextAllowedMs = nowFn() + result.delayMs;
+    // 0.7.7: what the round came to, for the line "Last read" (HTTP 0 = no answer at all = NETWORK; a failure without an HTTP code = UNKNOWN)
+    lastRead = { ok: result.kind === 'OK', tag: result.kind === 'OK' ? null : (result.http === 0 ? 'NETWORK' : (Number.isInteger(result.http) && result.http > 0 ? 'HTTP ' + result.http : 'UNKNOWN')), at: nowFn(), saved: result.kind !== 'OK' || result.saved !== false };
     setLast(result);
     return result;
   }
@@ -4944,6 +5070,19 @@ function viewsAgeMs(view, nowMs) { return view.ageSeconds * 1000 + Math.max(0, n
 function viewsSource(view, nowMs) {
   const ms = viewsAgeMs(view, nowMs);
   return 'KS server, updated ' + shareAgoText(ms) + (ms > VIEWS_STALE_S * 1000 ? ' · STALE' : '');
+}
+// 0.7.7: the line under the switch that says what the last read of the KS server came to (snap = views.snapshot()). Only the kind, the HTTP code, the age and the code of a stop:
+// never the key, an address with a key, a token or text from the server. null = nothing to say (the switch is off).
+function viewsLastReadText(snap, nowMs) {
+  if (!snap || !snap.enabled) return null;
+  if (snap.stop) return 'Stopped: Torn rejected the key' + (Number.isInteger(snap.stop.code) ? ' (error ' + snap.stop.code + ')' : '') + '.';
+  const lr = snap.lastRead;
+  if (lr && Number.isFinite(lr.at)) {
+    const ago = shareAgoText(Math.max(0, nowMs - lr.at));
+    return lr.ok ? 'Last read: OK ' + ago + (lr.saved === false ? ' · not saved (kept for this page only)' : '') : 'Last read: failed (' + lr.tag + ') ' + ago;
+  }
+  if (snap.cache && Number.isFinite(snap.cache.fetchedAt)) return 'Last read: OK ' + shareAgoText(Math.max(0, nowMs - snap.cache.fetchedAt));      // a read of an earlier page load: its stored answer
+  return 'Last read: not tried yet';
 }
 function viewsPlural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
 // 0.7.1: the words of the data part ("Show the data"): races, average lap (the median), top 10 % lap (p10), fastest lap (the best)
@@ -5264,6 +5403,7 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   const title = track.title;
   const surface = trackSurfaceLabel(tid);
   const allowed = (allowedClasses || []).filter(function (c) { return KSRL.CLASSES.indexOf(c) >= 0; });
+  const raceClass = allowed.length === 0 ? null : allowed.slice().sort(function (a, b) { return KSRL.CLASSES.indexOf(a) - KSRL.CLASSES.indexOf(b); })[0];     // 0.7.7: the class of the race = the highest allowed class
   const isChase = chase === true;
   const tm = data.track_models || null;
   const fb = data.faction_builds || null;
@@ -5314,7 +5454,9 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   }
   if (best === null && data.records && isPlainObject(data.records.classes)) {
     let rb = null;
-    for (const cls of allowed) {
+    // 0.7.7: only the records of the class of the RACE (the highest allowed class). Lower classes never give BEST: where every record of the race class is a prize car
+    // that cannot be bought (Speedway, Convict, Uptown: five Stormatti Casteon), the next record down is a class B car that is not even allowed to be called the best here.
+    for (const cls of raceClass === null ? [] : [raceClass]) {
       const en = data.records.classes[cls];
       const t = en && en.tracks ? en.tracks[String(tid)] : null;
       for (const r of t && Array.isArray(t.records) ? t.records : []) {
@@ -5552,7 +5694,10 @@ function changeAnswerRows(d, ctx) {
     if (d.have) {
       const inRace = ctx && ctx.inRaceCarId === y.id;
       const within = d.haveWithin ? ' (as fast as ' + d.best.code + ' in races)' : '';
-      add('ksrl-ans-line', [ansT('✔ You have it: ' + nameCode(y.name, y.code) + ' #' + y.id + within + '. ' + (inRace ? 'It is already entered in this race.' : 'Click Change car on the green car below.'), true)]);
+      const button = inRace ? 'It is already entered in this race.' : 'Click Change car on the green car below.';
+      // 0.7.7: yours is ANOTHER car model than BEST and at least as fast: it is not "the" car above, so the line says what it is
+      if (y.carItemId !== d.best.carItemId) add('ksrl-ans-line', [ansT('✔ Use your ' + nameCode(y.name, y.code) + ' #' + y.id + ' — at least as fast as the ' + nameCode(d.best.name, d.best.code) + ' (' + ((d.gap && d.gap.source) || 'model') + '). ' + button, true)]);
+      else add('ksrl-ans-line', [ansT('✔ You have it: ' + nameCode(y.name, y.code) + ' #' + y.id + within + '. ' + button, true)]);
     } else if (y && d.best.carItemId === y.carItemId) {
       // 0.7.2: the same car model, another build: you DO have the car
       const tail = d.chase && d.swaps.length ? ' To match it: ' + d.swaps.map(function (s) { return s.name + ', ' + s.points + ' RP'; }).join('; ') + '.' : '';
@@ -6101,6 +6246,8 @@ function boot() {
     body.appendChild(det.toggle);
     body.appendChild(det.box);
     for (const e of (extra && extra.pre) || []) det.box.appendChild(e);
+    const lastRead = viewsLastReadText(views.snapshot(), deps.now());       // 0.7.7: the Parts panel has no switch of its own (it is in the Cars panel), but shows what the last read of the KS server came to
+    if (lastRead !== null) det.box.appendChild(h('div', 'ksrl-row ksrl-legend ksrl-views-lastread', lastRead));
     const foot = h('div', 'ksrl-foot');
     foot.appendChild(h('div', null, 'Estimates come from a fitted model, not from Torn. ' + GAP_NOTE));
     for (const e of (extra && extra.notes) || []) foot.appendChild(e);
@@ -6512,6 +6659,8 @@ function boot() {
     }
     if (alertSlot && !(stt.kind === 'OK' || stt.kind === 'OFF' || stt.kind === 'WAITING')) alertSlot.appendChild(status);     // 0.7.2: ERROR, STALE, OFFLINE, WAIT, CHECKING ... stay in view
     else box.appendChild(status);
+    const lastRead = viewsLastReadText(views.snapshot(), deps.now());       // 0.7.7: what the last read came to (no new call)
+    if (lastRead !== null) box.appendChild(h('div', 'ksrl-share-line ksrl-views-lastread', lastRead));
     apply();
     return box;
   }
@@ -6978,8 +7127,8 @@ if (typeof document === 'undefined') {
     SHARE_DISCLOSURE: SHARE_DISCLOSURE, SHARE_TITLE: SHARE_TITLE, SHARE_CARS_INTERVAL_MS: SHARE_CARS_INTERVAL_MS, SHARE_BUDGET_WAIT_MS: SHARE_BUDGET_WAIT_MS,
     createKsServer: createKsServer, createViewsReader: createViewsReader, realResultsRows: realResultsRows, viewsCheckAnswer: viewsCheckAnswer, viewsReadCache: viewsReadCache, viewsReadSwitch: viewsReadSwitch,
     viewsDetailsOpen: viewsDetailsOpen, shareNoticePending: shareNoticePending, shareNoticeAck: shareNoticeAck,
-    VIEWS_SWITCH_STORE: VIEWS_SWITCH_STORE, VIEWS_CACHE_STORE: VIEWS_CACHE_STORE, VIEWS_DETAILS_STORE: VIEWS_DETAILS_STORE, SHARE_NOTICE_STORE: SHARE_NOTICE_STORE, VIEW_NAMES: VIEW_NAMES, VIEWS_INTERVAL_MS: VIEWS_INTERVAL_MS, VIEWS_STALE_S: VIEWS_STALE_S,
-    VIEWS_TITLE: VIEWS_TITLE, VIEWS_DISCLOSURE: VIEWS_DISCLOSURE, VIEWS_NOT_ALLOWED_TEXT: VIEWS_NOT_ALLOWED_TEXT, VIEWS_OFF_ROW: VIEWS_OFF_ROW, SHARE_NOTICE_TEXT: SHARE_NOTICE_TEXT,
+    VIEWS_SWITCH_STORE: VIEWS_SWITCH_STORE, VIEWS_CACHE_STORE: VIEWS_CACHE_STORE, VIEWS_IDX_STORE: VIEWS_IDX_STORE, VIEWS_PART_PREFIX: VIEWS_PART_PREFIX, VIEWS_PART_MAX: VIEWS_PART_MAX, viewsStoreRecord: viewsStoreRecord, viewsStoreClear: viewsStoreClear, viewsLoadStored: viewsLoadStored, viewsSum: viewsSum, viewsSplit: viewsSplit, VIEWS_DETAILS_STORE: VIEWS_DETAILS_STORE, SHARE_NOTICE_STORE: SHARE_NOTICE_STORE, VIEW_NAMES: VIEW_NAMES, VIEWS_INTERVAL_MS: VIEWS_INTERVAL_MS, VIEWS_STALE_S: VIEWS_STALE_S,
+    VIEWS_TITLE: VIEWS_TITLE, viewsLastReadText: viewsLastReadText, VIEWS_DISCLOSURE: VIEWS_DISCLOSURE, VIEWS_NOT_ALLOWED_TEXT: VIEWS_NOT_ALLOWED_TEXT, VIEWS_OFF_ROW: VIEWS_OFF_ROW, SHARE_NOTICE_TEXT: SHARE_NOTICE_TEXT,
     factionDataNote: factionDataNote, FACTION_NOTE_PARTS_END: FACTION_NOTE_PARTS_END, FACTION_NOTE_CARS_END: FACTION_NOTE_CARS_END,
     factionNoteCarsEnd: factionNoteCarsEnd, FACTION_NOTE_CARS_END_RECORDS: FACTION_NOTE_CARS_END_RECORDS, FACTION_NOTE_CARS_END_MIXED: FACTION_NOTE_CARS_END_MIXED,
     createRecordsReader: createRecordsReader, recordsForDecision: recordsForDecision, recordsReadStore: recordsReadStore, recordsFreshIds: recordsFreshIds,
