@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PC
 // @namespace    kingshade.torn
-// @version      2.5.0
+// @version      2.6.1
 // @downloadURL  https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Torn_War_Dibs_PC.user.js
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Torn_War_Dibs_PC.user.js
 // @description  PC TEST: DIBS as a native roster column beside Torn's Attack cell; FF and Est from FFScouter's get-stats API.
@@ -17,6 +17,65 @@
 // ==/UserScript==
 
 /*
+ * KS Torn War Dibs PC v2.6.1 (2026-12-22) -- DIBS FF floor removed: targets from Fair Fight 1.00 up to 3.40 can be called (was 2.00-3.40)
+ * INCLUDES 2.6.0.
+ * ONE MAIN CHANGE: the lowest Fair Fight a target may have for DIBS is now 1.00 (it was 2.00). Owner decision
+ * 2026-12-22 for the war against MoonFall, where nearly every target is below FF 2.00 for us and almost none
+ * could be called. A Fair Fight cannot be lower than 1.00, so this removes the floor. The ceiling, the 2:00 gate,
+ * low life and online = free for all are exactly as in 2.6.0. Name, namespace, update address and every storage
+ * name are those of 2.6.0. War Dibs PC and PDA share one version number (2.6.1 for both); War Room (the page) gets
+ * the same rule (R41) and the DIBS guide the same sentence.
+ * FIXED
+ *   - (nothing was broken; this is a rule change decided by the owner)
+ * CHANGED
+ *   - CONFIG.minFairFight 2.0 -> 1.0. It is read in one place only (decideTarget: ff < minFairFight gives LOCKED
+ *     "fair-fight-too-low") and in the button texts that show the allowed range, which follow by themselves.
+ *   - The panel note (both the normal text and the text shown before own-war confirmation) now reads
+ *     "Hospital ≤2:00 + FF 1.00–3.40" (was 2.00–3.40).
+ * NOT CHANGED
+ *   - maxFairFight 3.40, lowHpMaxFairFight 4.50, lowHpLifeMaxRatio 0.30, gateSeconds 120, online = free for all,
+ *     an unknown Fair Fight (null) stays LOCKED / unverifiable, hospital abroad, 48 h, the claim chain of 2.6.0, the
+ *     clock, the life queue, every other text and colour, the user's own FF filter (Filters -> FF range), @connect,
+ *     @grant, the name, the update address, every storage name.
+ * KNOWN ISSUES
+ *   - None found. The published DIBS rules in the forum post ("FF range 2 to 3.40") are not changed by this file.
+ * VERIFICATION
+ *   - Synthetic only (rig with stand-in Torn and KS services). Not yet seen on the real Torn page. See RAPPORT_2.6.1.txt.
+ *
+ * KS Torn War Dibs PC v2.6.0 (2026-12-08) -- The two Torn checks before a claim are asked at the same time (was: one after the other)
+ * ONE MAIN CHANGE: when DIBS is pressed, the script asks Torn two things before it tells the KS server: whether
+ * your own war is LIVE (/v2/faction/wars) and what the target's status is (/v2/user/<id>/basic). Until now the
+ * second question was only sent after the first answer had come back, so the press paid for two whole round
+ * trips to Torn (about 330 ms on a PC, 0.8-0.9 s on a phone connection in the measurement of 2026-11-27). Now both
+ * are sent at once and the press waits for the slower of the two. War Room (the page) gets the same rule (R40).
+ * Name, namespace, update address and every storage name are those of 2.5.0. War Dibs PC and PDA share one
+ * version number (2.6.0 for both).
+ * FIXED
+ *   - A DIBS press waited for two Torn answers one after the other.
+ * CHANGED
+ *   - claimSharedTarget starts fetchOwnWars and verifyFreshTargetBasicForClaim together, with no await between
+ *     them, at the same place where fetchOwnWars started before (after the board check and, for low life, the
+ *     life-read slot). The wars answer is judged when it arrives (ownWarsFreshLive with the 5 s limit is run in
+ *     the wars call's own continuation), so a slow basic answer cannot turn a fresh wars answer into an old one.
+ *     The basic answer keeps its own time stamp. The press then waits until both have answered or failed.
+ *   - The verdict is taken in the same order and with the same words as before: a wars failure or a wars answer
+ *     that is not LIVE first ("fresh own faction wars did not confirm LIVE", also when the basic call failed or
+ *     says abroad), then a basic failure, then "target is in a hospital abroad" / "hospital place not confirmed" /
+ *     "fresh target basic verification failed", then the rest of the chain exactly as in 2.5.0.
+ * NOT CHANGED
+ *   - The DIBS rules, the 2:00 gate, the clock (getTornNowMs), the life queue and its timers, the low-life
+ *     rules (the third Torn call, the fresh life read, still comes after the two and is not parallel), the
+ *     board freshness check, one press = at most one claim, hospitalUntil, the claim request, the number of Torn
+ *     calls for a press that goes through (2; 3 for low life), every request, @connect, @grant, the name, the
+ *     update address, every storage name, every text and colour.
+ * KNOWN ISSUES
+ *   - When the wars answer says the war is not LIVE (or the call fails), the basic call has already been sent:
+ *     2 Torn calls for that press instead of 1.
+ *   - For low life the third call (the fresh life read) still waits for the first two (about 150-400 ms).
+ * VERIFICATION
+ *   - Synthetic only (rig with stand-in Torn and KS services, delays per path). Not yet seen on the real Torn
+ *     page. See RAPPORT_2.6.0.txt.
+ *
  * KS Torn War Dibs PC v2.5.0 (2026-11-28) -- Low-life life read starts the moment a target enters the 2:00 window (was: next 10 s status poll)
  * ONE MAIN CHANGE: a target that can become a low-life DIBS (Fair Fight above 3.40 and at most 4.50, in
  * hospital at home, not online, no DIBS on it) is READY only after a fresh life reading shows 30% or less.
@@ -982,8 +1041,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs PC",
-    version: "2.5.0",
-    instanceKey: "__ksTornWarDibsPcV250",
+    version: "2.6.1",
+    instanceKey: "__ksTornWarDibsPcV261",
     rowHostPrefix: "ks-twd-wse-row-v010-",
     rosterStyleId: "ks-twd-wse-roster-style-v010",
     panelId: "ks-twd-wse-panel",
@@ -1011,7 +1070,7 @@
 
   const CONFIG = Object.freeze({
     gateSeconds: 120,
-    minFairFight: 2.0,
+    minFairFight: 1.0,   // 2.6.1: was 2.0 (floor removed; a Fair Fight is never below 1.00)
     maxFairFight: 3.4,
     lowHpLifeMaxRatio: 0.30,
     lowHpMaxFairFight: 4.5,
@@ -5283,11 +5342,28 @@
         if (writeRuntimeCurrent()) holdSharedWriteFailure("War Room: claim refused · low life could not be confirmed");
         return;
       }
-      if (!(await fetchOwnWars({ force: true })) || !ownWarsFreshLive(CONFIG.ownWarsWriteMaxAgeMs)) {
-        throw new Error("fresh own faction wars did not confirm LIVE");
-      }
+      // 2.6.0: the two Torn checks before the claim are asked at the same time (was: wars first, then the
+      // target's basic, one round trip after the other). Both are started here with no await between them;
+      // the wars answer is judged in its own continuation (ownWarsFreshLive measures the age of THAT answer,
+      // so a slow basic cannot make a fresh wars answer old); the basic answer stamps its own fetchedAt as
+      // before. Both promises have a handler from the start, so nothing is left unhandled. When both have
+      // answered, the verdict is taken in the old order with the old words: wars first, then basic.
+      // Both calls go through the script's own Torn budget (reserveTornRequest) as before.
       let targetBasicProof = null;
-      if (!(await verifyFreshTargetBasicForClaim(targetId, writeRuntimeCurrent, proof => { targetBasicProof = proof; }))) {
+      const warsAsked = fetchOwnWars({ force: true }).then(
+        confirmed => ({ error: null, live: Boolean(confirmed) && ownWarsFreshLive(CONFIG.ownWarsWriteMaxAgeMs) }),
+        error => ({ error, live: false })
+      );
+      const basicAsked = verifyFreshTargetBasicForClaim(targetId, writeRuntimeCurrent, proof => { targetBasicProof = proof; }).then(
+        accepted => ({ error: null, accepted: Boolean(accepted) }),
+        error => ({ error, accepted: false })
+      );
+      const warsAnswer = await warsAsked;
+      const basicAnswer = await basicAsked;
+      if (warsAnswer.error) throw warsAnswer.error;
+      if (!warsAnswer.live) throw new Error("fresh own faction wars did not confirm LIVE");
+      if (basicAnswer.error) throw basicAnswer.error;
+      if (!basicAnswer.accepted) {
         // 1.1.19: say why when Torn says the hospital is not at home.
         if (targetBasicProof?.refusedPlace === HOSPITAL_PLACE.ABROAD) {
           if (writeRuntimeCurrent()) holdSharedWriteFailure("War Room: claim refused · target is in a hospital abroad");
@@ -7064,7 +7140,7 @@
         <div class="editor" data-role="torn-key-editor"><input data-role="torn-key-input" type="text" maxlength="16" autocomplete="off" placeholder="16-character Torn API key"><button type="button" data-role="torn-key-save">Save</button><button type="button" data-role="torn-key-cancel">Cancel</button></div>
         <div class="controls"><button type="button" data-role="share-toggle" aria-pressed="false">Share with KS: OFF</button><span class="sep">·</span><span data-role="share-status">Off · nothing is sent.</span></div>
         <div class="note">Share with KS: when on, KS War Dibs reads your own battle stats from Torn's API every 6 hours while your own war page is open and sends only the five numbers (strength, defense, speed, dexterity, total) to the KS War Room server. KS uses them only to turn Fair Fight results into stat estimates for the faction. They are never shown to anyone, inside or outside the faction. It does not change DIBS. Your key is sent to the KS War Room server only at sign-in, as for DIBS, and is never stored or logged there. Turning this off stops all sending.</div>
-        <div class="note" data-role="note">LIVE: Hospital ≤2:00 + FF 2.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</div>
+        <div class="note" data-role="note">LIVE: Hospital ≤2:00 + FF 1.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</div>
         <div class="api-policy">
           <strong>Torn API key:</strong> stored only locally, encrypted in this browser; sent to api.torn.com and, when signing in, to the KS War Room server, which asks Torn who the key belongs to and does not store or log it. Purpose: key-owner identity, own-faction Ranked War state, one opponent-members status batch while the roster is visible, and one final target basic check immediately before DIBS, and life of opponents who are about to leave hospital (low-life DIBS), and the names of your own faction's members for the DIBS column (one request at most every 5 minutes, kept in memory only). Required selections: faction → members,wars and user → basic, profile (and battlestats, for Share with KS only).
           <br>
@@ -7223,7 +7299,7 @@
     const note = $("note");
     if (note) note.textContent = rwState.phase === RW_PHASE.PREWAR
       ? `PREWAR: DIBS locked · ${formatRwRunway(rwState.runwaySeconds)} to start.`
-      : "LIVE requires own /wars confirmation. Hospital ≤2:00 + FF 2.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.";
+      : "LIVE requires own /wars confirmation. Hospital ≤2:00 + FF 1.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.";
   }
 
   async function saveSharedKeyFromEditor() {

@@ -928,7 +928,7 @@
           <dt>DIBS rules</dt>
           <dd>The same rules as KS Torn War Dibs PC and PDA, decided the same way. A target can be
             called only while the war is live, in hospital with 2:00 or less left, with a Fair
-            Fight of 2.00&ndash;3.40. A target with 30% life or less may be called up to Fair Fight
+            Fight of 1.00&ndash;3.40. A target with 30% life or less may be called up to Fair Fight
             4.50. A target that is online is free for all and cannot be called; when its activity
             is unknown or the reading is too old, DIBS applies as usual. One active DIBS per
             member; the first successful DIBS wins and the holder can release it. A target in a
@@ -1219,7 +1219,7 @@
       <span class="tid simreset-size" id="simResetIdleSize" aria-hidden="true"></span>
       <span class="tid simreset-size" id="simResetArmedSize" aria-hidden="true"></span>
     </div>
-    <p class="rulesline" id="rulesLine">LIVE: Hospital ≤2:00 + FF 2.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</p>
+    <p class="rulesline" id="rulesLine">LIVE: Hospital ≤2:00 + FF 1.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</p>
     <div class="stale" id="staleBar" hidden></div>
     <div class="stale" id="ffBar" hidden></div>
     <div id="targetHost"></div>
@@ -1396,7 +1396,7 @@
 
   const CONFIG = Object.freeze({
     gateSeconds: 120,
-    minFairFight: 2.0,
+    minFairFight: 1.0,   // R41: was 2.0 (DIBS floor removed, owner decision 2026-12-22; a Fair Fight is never below 1.00)
     maxFairFight: 3.4,
     lowHpLifeMaxRatio: 0.30,
     lowHpMaxFairFight: 4.5,
@@ -6836,6 +6836,14 @@
   // target. All of them go through the page's own 100-a-minute limit. If Torn
   // refuses, fails or does not answer in time, nothing is sent.
   //
+  // R40: 2 and 3 are asked AT THE SAME TIME - one round trip instead of two -
+  // and both answers are awaited before anything is decided. The answers are
+  // then judged in the order above, with the same words: a failed or "no"
+  // war answer decides first, also when the target answer failed too. The
+  // target answer's age is stamped the moment IT arrives, not when both have,
+  // so it is never read as younger than it is. The one difference from asking
+  // in turn: when the war answer says no, the target has already been asked.
+  //
   // The scripts add Torn's cache-bypass to calls 2 and 3. This page does not:
   // the project's own rule is never to use one. An answer here can therefore
   // be one Torn has kept for up to thirty seconds.
@@ -6865,12 +6873,21 @@
     // Does the yes rest on low life - would it not be a yes without it?
     var restsOnLowLife = decisionFor(target, ctx, false).state !== TARGET_STATE.READY;
 
-    // 2. The war, from Torn, now.
-    try {
-      await Roster.loadWar({ timeoutMs: CONFIG.requestTimeoutMs });
-    } catch (error) {
+    // 2 and 3. R40: the war and the target, from Torn, now - both asked at
+    // once. Neither promise is left without a handler, and neither is cut
+    // short by the other: the wait is the slower of the two, at most 15 s.
+    var warAsked = Roster.loadWar({ timeoutMs: CONFIG.requestTimeoutMs })
+      .then(function () { return { failed: null }; }, function (error) { return { failed: error }; });
+    var targetAsked = Roster.loadBasic(targetId, { timeoutMs: CONFIG.requestTimeoutMs })
+      .then(function (payload) { return { failed: null, fresh: freshBasicStatus(payload, targetId, nowMs()) }; })
+      .catch(function (error) { return { failed: error }; });
+    var warAnswer = await warAsked;
+    var targetAnswer = await targetAsked;
+
+    // 2. The war.
+    if (warAnswer.failed) {
       return no('Torn did not confirm the war', 'Torn could not confirm that the war is live just now (' +
-        tornSays(error) + '), so the target was not called.');
+        tornSays(warAnswer.failed) + '), so the target was not called.');
     }
     var war = Roster.war();
     if (!war || war.warId !== warIdAtPress) {
@@ -6880,14 +6897,12 @@
       return no('The war is not live', 'Torn says the war is not live, so the target was not called.');
     }
 
-    // 3. The target, from Torn, now.
-    var fresh;
-    try {
-      fresh = freshBasicStatus(await Roster.loadBasic(targetId, { timeoutMs: CONFIG.requestTimeoutMs }), targetId, nowMs());
-    } catch (error) {
+    // 3. The target.
+    if (targetAnswer.failed) {
       return no('Torn did not confirm the target', 'Torn could not confirm that target just now (' +
-        tornSays(error) + '), so it was not called.');
+        tornSays(targetAnswer.failed) + '), so it was not called.');
     }
+    var fresh = targetAnswer.fresh;
     if (!fresh) {
       return no('Torn did not confirm the target', 'Torn’s answer about that target could not be read, so it was not called.');
     }
