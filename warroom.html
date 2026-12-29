@@ -928,7 +928,7 @@
           <dt>DIBS rules</dt>
           <dd>The same rules as KS Torn War Dibs PC and PDA, decided the same way. A target can be
             called only while the war is live, in hospital with 2:00 or less left, with a Fair
-            Fight of 1.00&ndash;3.40. A target with 30% life or less may be called up to Fair Fight
+            Fight of 2.00&ndash;3.40. A target with 30% life or less may be called up to Fair Fight
             4.50. A target that is online is free for all and cannot be called; when its activity
             is unknown or the reading is too old, DIBS applies as usual. One active DIBS per
             member; the first successful DIBS wins and the holder can release it. A target in a
@@ -1219,7 +1219,7 @@
       <span class="tid simreset-size" id="simResetIdleSize" aria-hidden="true"></span>
       <span class="tid simreset-size" id="simResetArmedSize" aria-hidden="true"></span>
     </div>
-    <p class="rulesline" id="rulesLine">LIVE: Hospital ≤2:00 + FF 1.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</p>
+    <p class="rulesline" id="rulesLine">LIVE: Hospital ≤2:00 + FF 2.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</p>
     <div class="stale" id="staleBar" hidden></div>
     <div class="stale" id="ffBar" hidden></div>
     <div id="targetHost"></div>
@@ -1396,7 +1396,7 @@
 
   const CONFIG = Object.freeze({
     gateSeconds: 120,
-    minFairFight: 1.0,   // R41: was 2.0 (DIBS floor removed, owner decision 2026-12-22; a Fair Fight is never below 1.00)
+    minFairFight: 2.0,   // R42: back to 2.0 (R41 had 1.0 for the MoonFall war only; owner decision 2026-12-22, war over 2026-12-27)
     maxFairFight: 3.4,
     lowHpLifeMaxRatio: 0.30,
     lowHpMaxFairFight: 4.5,

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PDA
 // @namespace    kingshade.torn
-// @version      2.6.1
+// @version      2.6.2
 // @description  Roster-local PDA presentation with v1.5.145 authority and shared-claim safety.
 // @author       Kingshade
 // @match        https://www.torn.com/factions.php*
@@ -15,6 +15,33 @@
 // ==/UserScript==
 
 /*
+ * 2.6.2 (2026-12-27): DIBS FF floor back to 2.00: targets from Fair Fight 2.00 up to 3.40 can be called (2.6.1 had 1.00 for one war)
+ * INCLUDES 2.6.1, 2.6.0 and 2.5.1.
+ * ONE MAIN CHANGE: the lowest Fair Fight a target may have for DIBS is 2.00 again (2.6.1 had 1.00). Owner decision
+ * 2026-12-22: the floor was removed only for the war against MoonFall ("we go back to 2-3.40 before the next war"),
+ * and the owner stated on 2026-12-27 that the war is over. This is the exact reversal of the floor part of 2.6.1. The
+ * ceiling, the 2:00 gate, low life and online = free for all are exactly as in 2.6.1. Name, namespace, update address
+ * and every storage name are those of 2.6.1. War Dibs PC and PDA share one version number (2.6.2 for both); War Room
+ * (the page) gets the same rule (R42) and the DIBS guide the same sentence.
+ * FIXED
+ *   - (nothing was broken; this is a rule change decided by the owner)
+ * CHANGED
+ *   - CONFIG.minFairFight 1.0 -> 2.0. It is read in one place only (decideTarget: ff < minFairFight gives LOCKED
+ *     "fair-fight-too-low") and in the button texts that show the allowed range, which follow by themselves.
+ *   - The panel note (both the normal text and the text shown before own-war confirmation) reads
+ *     "Hospital ≤2:00 + FF 2.00–3.40" again (2.6.1 had 1.00–3.40).
+ * NOT CHANGED
+ *   - The DEMO example for a target locked by Fair Fight (3.5-4.1, changed in 2.6.1) is kept: it is above the ceiling 3.40, so it is locked with the floor at 2.00 as well.
+ *   - maxFairFight 3.40, lowHpMaxFairFight 4.50, lowHpLifeMaxRatio 0.30, gateSeconds 120, online = free for all,
+ *     an unknown Fair Fight (null) stays LOCKED / unverifiable, hospital abroad, 48 h, the claim chain of 2.6.0, the
+ *     clock, the life queue, every other text and colour, the user's own FF filter (Filters -> FF range), @connect,
+ *     @grant, the name, the update address, every storage name.
+ * KNOWN ISSUES
+ *   - None found. The published DIBS rules in the forum post ("FF range 2 to 3.40") are not changed by this file.
+ * VERIFICATION
+ *   - 2.6.1 was verified live in the MoonFall war (owner, 2026-12-27).
+ *   - 2.6.2: synthetic only (rig with stand-in Torn and KS services). Not yet seen on the real Torn page or the phone. See RAPPORT_2.6.2.txt.
+ *
  * 2.6.1 (2026-12-22): DIBS FF floor removed: targets from Fair Fight 1.00 up to 3.40 can be called (was 2.00-3.40)
  * INCLUDES 2.6.0 and 2.5.1.
  * ONE MAIN CHANGE: the lowest Fair Fight a target may have for DIBS is now 1.00 (it was 2.00). Owner decision
@@ -1031,8 +1058,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs",
-    version: "2.6.1",
-    instanceKey: "__ksTornWarDibsPdaV261Test",
+    version: "2.6.2",
+    instanceKey: "__ksTornWarDibsPdaV262Test",
     layerId: "ks-twd-pda-layer",
     rowHostPrefix: "ks-twd-pda-row-",
     panelId: "ks-twd-pda-panel",
@@ -1079,7 +1106,7 @@
 
   const CONFIG = Object.freeze({
     gateSeconds: 120,
-    minFairFight: 1.0,   // 2.6.1: was 2.0 (floor removed; a Fair Fight is never below 1.00)
+    minFairFight: 2.0,   // 2.6.2: back to 2.0 (2.6.1 had 1.0 for the MoonFall war only)
     maxFairFight: 3.4,
     lowHpLifeMaxRatio: 0.30,
     lowHpMaxFairFight: 4.5,
@@ -6814,7 +6841,7 @@
     return DEMO_STATES[id % DEMO_STATES.length];
   }
 
-  // An FF inside the 1.00-3.40 gate for the rows shown as attackable, outside it
+  // An FF inside the 2.00-3.40 gate for the rows shown as attackable, outside it
   // (above the ceiling, 2.6.1) for the row shown as blocked by FF. Illustrative only.
   function demoFairFightForTarget(targetId) {
     const id = Number(targetId) || 0;
@@ -7489,7 +7516,7 @@
             <div class="status-item"><span class="status" data-role="share-status">Off · nothing is sent.</span></div>
             <div class="note share-note">When on, KS War Dibs reads your own battle stats from Torn's API every 6 hours while your own war page is open and sends only the five numbers (strength, defense, speed, dexterity, total) to the KS War Room server. KS uses them only to turn Fair Fight results into stat estimates for the faction. They are never shown to anyone, inside or outside the faction. It does not change DIBS. Your key is sent to the KS War Room server only at sign-in, as for DIBS, and is never stored or logged there. Turning this off stops all sending.</div>
           </div>
-          <div class="note" data-role="note">LIVE: Hospital ≤2:00 + FF 1.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</div>
+          <div class="note" data-role="note">LIVE: Hospital ≤2:00 + FF 2.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.</div>
           <div class="controls"><button type="button" data-role="about-toggle" aria-expanded="false">About — data &amp; privacy</button></div>
           <div class="about-panel" data-role="about-panel">
             <div class="api-policy">
@@ -9461,7 +9488,7 @@
     if ($("torn-key-cancel")) $("torn-key-cancel").disabled = tornChangeBusy;
     const note = $("note");
     if (note) {
-      note.textContent = "LIVE: Hospital ≤2:00 + FF 1.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.";
+      note.textContent = "LIVE: Hospital ≤2:00 + FF 2.00–3.40. Online targets are free for all. Low life (≤30%): FF up to 4.50. First successful DIBS wins; claimant can RELEASE.";
     }
 
     // Relocate the FF/Torn key controls: broken out into the always-visible
