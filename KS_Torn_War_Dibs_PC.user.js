@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Torn War Dibs PC
 // @namespace    kingshade.torn
-// @version      2.6.2
+// @version      2.6.3
 // @downloadURL  https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Torn_War_Dibs_PC.user.js
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Torn_War_Dibs_PC.user.js
 // @description  PC TEST: DIBS as a native roster column beside Torn's Attack cell; FF and Est from FFScouter's get-stats API.
@@ -17,6 +17,43 @@
 // ==/UserScript==
 
 /*
+ * KS Torn War Dibs PC v2.6.3 (2026-12-29) -- DIBS press: the KS War Room server is told the moment you press DIBS (logging only; decides nothing)
+ * INCLUDES 2.6.2, 2.6.1 and 2.6.0.
+ * ONE MAIN CHANGE (KS Click Time, stage 2): when you press DIBS on a target that is READY, the script sends one small
+ * message "press" to the KS War Room server (POST /war/<war id>/press) in the same moment, before the two Torn
+ * checks and before anything else of the claim runs. The server only writes a log line (who, which target, when it
+ * arrived, how long the connection takes); it decides nothing and stores nothing. The claim that follows is exactly
+ * the claim of 2.6.2: same order, same Torn checks, same times, same texts. The press is never waited for.
+ * FIXED
+ *   - (nothing was broken; this adds a measurement)
+ * ADDED
+ *   - ksSendPress(targetId, hospitalUntil): one POST to /war/<wire id>/press with exactly { session, targetId,
+ *     hospitalUntil, n }. hospitalUntil is Torn's status.until (unix seconds) for the target from the fresh members
+ *     batch the READY decision rests on, and is left out when there is no such whole number. n is a counter per page
+ *     load that starts at 1 and grows by 1 per press. It is sent with gmXhr directly (timeout 5 s), never through
+ *     ksServerRequest: no sign-in is made for it, the answer is never read, nothing is awaited, and every failure
+ *     (404 from an older server, 401, 5xx, timeout, network error, no answer) is ignored without a word on the
+ *     panel, without a status change, without back-off, without a new sign-in and without a retry.
+ *   - It is sent only when a sign-in already exists in memory (ksSessionReady) and the page is not in VIEW. Never on
+ *     release, never from a timer, a poll or a redraw, never automatically: one DIBS press, one press message.
+ *   - ksServerPathAllowed lets exactly /war/<wire id of the war on screen>/press through. "press" is NOT in
+ *     KS_SERVER.warOps, so the server clock (recordServerClock) is never fed from a press answer. A test build sends
+ *     it to sim-<war id> like every other war call.
+ *   - The About text of the panel and the DIBS guide say what the press message is (compliance: nothing undisclosed).
+ *   - Test builds only: a Send test press button, so the press can be checked before a war is live. Not present in this build.
+ * CHANGED
+ *   - Only the version (2.6.3) and the instance key. No rule, text, time or storage name changes.
+ * NOT CHANGED
+ *   - The claim chain (board read, life read, the two Torn checks started together, the verdict order, the claim
+ *     request), release, who may get DIBS (2:00 gate, FF 2.00-3.40, low life up to 4.50, online = free for all, hospital
+ *     abroad, 48 h), the clock and its panel line, the name, the namespace, @match, @grant, @connect (the KS War Room
+ *     host was already there), @updateURL/@downloadURL and every storage name.
+ * KNOWN ISSUES
+ *   - The server logs the press only; nothing yet uses it. The panel clock line that is cut off in a narrow panel is a
+ *     separate matter (a later version).
+ * VERIFICATION
+ *   - Synthetic only (rig with stand-in Torn and KS services). Not yet seen on the real Torn page. See RAPPORT_2.6.3.txt.
+ *
  * KS Torn War Dibs PC v2.6.2 (2026-12-27) -- DIBS FF floor back to 2.00: targets from Fair Fight 2.00 up to 3.40 can be called (2.6.1 had 1.00 for one war)
  * INCLUDES 2.6.1 and 2.6.0.
  * ONE MAIN CHANGE: the lowest Fair Fight a target may have for DIBS is 2.00 again (2.6.1 had 1.00). Owner decision
@@ -1067,8 +1104,8 @@
 
   const SCRIPT = Object.freeze({
     name: "KS Torn War Dibs PC",
-    version: "2.6.2",
-    instanceKey: "__ksTornWarDibsPcV262",
+    version: "2.6.3",
+    instanceKey: "__ksTornWarDibsPcV263",
     rowHostPrefix: "ks-twd-wse-row-v010-",
     rosterStyleId: "ks-twd-wse-roster-style-v010",
     panelId: "ks-twd-wse-panel",
@@ -2307,9 +2344,59 @@
     // 1.1.16: Share with KS, the one intel route a member may call.
     if (path === "/intel/submit") return true;
     try {
+      // 2.6.3: the press message (KS Click Time). Only this exact path, never in warOps.
+      if (path === ksPressPath()) return true;
       return KS_SERVER.warOps.some(op => path === ksWarPath(op));
     } catch {
       return false;
+    }
+  }
+
+  // 2.6.3 (KS Click Time, stage 2): the press message. "press" is deliberately NOT one of KS_SERVER.warOps:
+  // everything in warOps feeds the server clock (recordServerClock) and goes through ksServerRequest, which
+  // signs in, waits and sets SERVER OFFLINE / back-off on failure. A press does none of that.
+  function ksPressPath() {
+    return `/war/${wireWarId(ksWarIdOnScreen())}/press`;
+  }
+
+  // Per page load; the first press is n = 1. Two presses on the same target are never identical.
+  let ksPressSerial = 0;
+
+  // The whole press, synchronous up to the one gmXhr call, and it never throws, never awaits and never reads the
+  // answer. Returns true when the request was handed to gmXhr, otherwise false (claimSharedTarget does not read it). Sent only with a sign-in that already exists in memory, and never in VIEW. Nothing here touches the
+  // panel, a status, the back-off, the sign-in, the clock or the claim flow (R1-R7 of the KS Click Time specification).
+  function ksSendPress(targetId, hospitalUntil) {
+    try {
+      if (viewOnlyMode()) return false;
+      const apiKey = effectiveTornApiKey();
+      if (!apiKey || !ksSessionReady(apiKey)) return false;
+      const path = ksPressPath();
+      if (!ksServerPathAllowed(path)) return false;
+      const body = { session: ksSessionToken, targetId: String(targetId) };
+      if (Number.isSafeInteger(hospitalUntil) && hospitalUntil > 0) body.hospitalUntil = hospitalUntil;
+      ksPressSerial += 1;
+      body.n = ksPressSerial;
+      const sent = gmXhr({
+        method: "POST",
+        url: `${KS_SERVER.origin}${path}`,
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        data: JSON.stringify(body),
+        timeout: 5000
+      });
+      // The answer is never read; a rejected promise is caught so nothing is left unhandled.
+      Promise.resolve(sent).catch(() => {});
+      return true;
+    } catch { return false; }
+  }
+
+  // The hospital end time (unix seconds) the READY decision rests on: Torn's status.until for the target from the
+  // fresh members batch (computeHospitalSeconds reads the same field). null when there is no whole number.
+  function pressHospitalUntil(targetId) {
+    try {
+      const until = Number(freshOpponentStatusForTarget(targetId)?.until);
+      return Number.isSafeInteger(until) && until > 0 ? until : null;
+    } catch {
+      return null;
     }
   }
 
@@ -5321,6 +5408,9 @@
       updateBoundControls(); return;
     }
 
+    // 2.6.3 (KS Click Time): tell the KS server about the press now, before anything is awaited. Not awaited, never throws.
+    ksSendPress(targetId, pressHospitalUntil(targetId));
+
     const generation = runtimeGeneration;
     const operationSerial = ++sharedWriteOperationSerial;
     const writeKey = sharedApiKey;
@@ -7170,7 +7260,7 @@
         <div class="api-policy">
           <strong>Torn API key:</strong> stored only locally, encrypted in this browser; sent to api.torn.com and, when signing in, to the KS War Room server, which asks Torn who the key belongs to and does not store or log it. Purpose: key-owner identity, own-faction Ranked War state, one opponent-members status batch while the roster is visible, and one final target basic check immediately before DIBS, and life of opponents who are about to leave hospital (low-life DIBS), and the names of your own faction's members for the DIBS column (one request at most every 5 minutes, kept in memory only). Required selections: faction → members,wars and user → basic, profile (and battlestats, for Share with KS only).
           <br>
-          <strong>KS War Room (shared DIBS):</strong> the claim board, claim and release go to the KS War Room server (warroom.kingshadeprotocol.com). Signing in returns a temporary sign-in slip that is held only in this page's memory and is never stored. While your own war roster is visible the claim board is read every 2.5 seconds; when a claimed target is back in hospital its new hospital time is reported so the claim can be released. What is sent: your Torn API key (sign-in only), the war ID, target IDs and hospital times. The server keeps claims (target, your Torn ID, times) for less than a day.
+          <strong>KS War Room (shared DIBS):</strong> the claim board, claim and release go to the KS War Room server (warroom.kingshadeprotocol.com). When you press DIBS, the KS War Room server is told right away that you pressed (target ID and the target's hospital end time). It is used to measure click times only; it decides nothing. Signing in returns a temporary sign-in slip that is held only in this page's memory and is never stored. While your own war roster is visible the claim board is read every 2.5 seconds; when a claimed target is back in hospital its new hospital time is reported so the claim can be released. What is sent: your Torn API key (sign-in only), the war ID, target IDs and hospital times. The server keeps claims (target, your Torn ID, times) for less than a day.
           <br>
           Data Storage: Temporary (&lt; 1 day) · Data Sharing: Faction · Purpose of Use: Competitive advantage · Key Storage &amp; Sharing: Not stored/shared · Key Access Level: Public
           <br>
@@ -7228,10 +7318,61 @@
     return `${minutes}m ${seconds}s`;
   }
 
+  // 2.6.3, TEST BUILDS ONLY (KS_SERVER_TEST_BUILD true): the "Send test press" button, so the press can be checked
+  // before a war is live. In the normal build this never creates anything. One tap = exactly one call of
+  // ksSendPress, the same function a DIBS press uses: no claim, no Torn or FFScouter call, no board read, no sign-in,
+  // no change of status, back-off or clock. The target is the first valid target of the opponent list on screen
+  // (existing bindings, nothing new is read).
+  function firstTargetOnScreen() {
+    const root = mountedRosterRoot?.isConnected ? mountedRosterRoot : document.getElementById("faction_war_list_id");
+    if (!(root instanceof HTMLElement)) return "";
+    for (const row of root.querySelectorAll("li.enemy")) {
+      const binding = rowBindings.get(row);
+      if (binding && validTargetId(binding.targetId) && bindingForTarget(binding.targetId)) return String(binding.targetId);
+    }
+    return "";
+  }
+
+  function testPressTap(shadow) {
+    let text = "Not sent";
+    try {
+      const apiKey = effectiveTornApiKey();
+      const targetId = firstTargetOnScreen();
+      if (!apiKey || !ksSessionReady(apiKey)) text = "Not sent: War Room is not signed in";
+      else if (!targetId) text = "Not sent: no target on screen";
+      else if (ksSendPress(targetId, pressHospitalUntil(targetId))) text = `Test press ${ksPressSerial} sent`;
+    } catch { text = "Not sent"; }
+    const label = shadow.querySelector("[data-role='test-press-text']");
+    if (label) label.textContent = text;
+  }
+
+  function syncTestPressControl(shadow) {
+    if (!KS_SERVER_TEST_BUILD) return;
+    const existing = shadow.querySelector("[data-role='test-press-row']");
+    if (viewOnlyMode()) { existing?.remove(); return; }
+    if (existing) return;
+    const anchor = shadow.querySelector(".status-grid");
+    if (!anchor) return;
+    const row = document.createElement("div");
+    row.className = "controls";
+    row.setAttribute("data-role", "test-press-row");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("data-role", "test-press");
+    button.textContent = "Send test press";
+    const label = document.createElement("span");
+    label.setAttribute("data-role", "test-press-text");
+    label.className = "status";
+    button.addEventListener("click", event => { event.preventDefault(); registerTrustedInteraction(event); testPressTap(shadow); });
+    row.append(button, label);
+    anchor.parentNode.insertBefore(row, anchor);
+  }
+
   function updatePanel() {
     if (!runtimeActive || !isRuntimeEligible()) return;
     const host = document.getElementById(SCRIPT.panelId);
     if (!host?.shadowRoot) return;
+    syncTestPressControl(host.shadowRoot);
     const $ = role => host.shadowRoot.querySelector(`[data-role='${role}']`);
     const sharedItem = $("shared-item"); const tornItem = $("torn-item"); const rwItem = $("rw-item");
     if (sharedItem) sharedItem.dataset.state = sharedStatus.state;
