@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Racing Lab
 // @namespace    https://github.com/Hjunez/kingshade-leader-tools
-// @version      0.7.9
+// @version      0.7.10
 // @description  Shows the value of each racing part for the car and track you choose, on the Parts & Modifications page of Torn. Display only on the page. Two optional switches, both off until you switch them on: share your own races and cars with Kingshade, and show real race results from the KS server on Change car.
 // @author       Kingshade [4295791]
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Racing_Lab_PC.user.js
@@ -3015,7 +3015,7 @@ const KSRL = (function () {
 })();
 
 /* ksrl-parts BEGIN - pure logic, no DOM, runs in Node the same way as the engine */
-const SCRIPT_VERSION = '0.7.9';
+const SCRIPT_VERSION = '0.7.10';
 // Claude choice 2026-11-09 (TUNE-LIMIT 2026-10-08: ratio/turbo differences of 0.2-0.5 % do not show in real races). Change only on owner decision.
 const EQUAL_WITHIN_PCT = 0.5;
 // 0.6.0: open for every member of faction 48039. Kingshade, Cheese and Schosetta are let in, with no extra call; anyone else is checked once with
@@ -3958,23 +3958,32 @@ function validateSelection(selection, json) {
   return v.ok ? { ok: true, items: v.items, id: null } : { ok: false };
 }
 
+// 0.7.10: racing/carupgrades (about 42 000 characters) is kept in parts like the answer of the KS server (Torn PDA keeps no value that big); the other selections are small and stay single values.
+function cacheEnvelopeOk(selection) { return function (rec) { return isPlainObject(rec) && rec.schemaVersion === 1 && rec.source === selection && typeof rec.fetchedAt === 'string' && !Number.isNaN(Date.parse(rec.fetchedAt)); }; }
 function createStore(gm) {
+  const chunked = function (selection) { return selection === 'racing/carupgrades'; };
+  function cacheGet(selection) {
+    if (chunked(selection)) return chunkRead(gm, CACHE_PREFIX + selection, CACHE_PREFIX + selection, cacheEnvelopeOk(selection));
+    return gm.get(CACHE_PREFIX + selection, null);
+  }
+  function cacheDel(selection) { if (chunked(selection)) chunkClear(gm, CACHE_PREFIX + selection, CACHE_PREFIX + selection); else gm.del(CACHE_PREFIX + selection); }
   function read(selection, nowMs) {
     let rec = null;
-    try { rec = gm.get(CACHE_PREFIX + selection, null); } catch (e) { rec = null; }
+    try { rec = cacheGet(selection); } catch (e) { rec = null; }
     if (rec === null || rec === undefined) return null;
     const t = isPlainObject(rec) && typeof rec.fetchedAt === 'string' ? Date.parse(rec.fetchedAt) : NaN;
     if (!isPlainObject(rec) || rec.schemaVersion !== 1 || rec.source !== selection || Number.isNaN(t)) {
-      gm.del(CACHE_PREFIX + selection);                         // wrong schemaVersion or source: thrown away, fetched again
+      cacheDel(selection);                                      // wrong schemaVersion or source: thrown away, fetched again
       return null;
     }
     const v = validateSelection(selection, rec.value);
-    if (!v.ok) { gm.del(CACHE_PREFIX + selection); return null; }
+    if (!v.ok) { cacheDel(selection); return null; }
     if (nowMs - t > CACHE_TTL_MS[selection] || t > nowMs + 60000) return null;
     return { value: rec.value, items: v.items, id: v.id, fetchedAtMs: t };
   }
   function write(selection, value, nowMs) {
-    gm.set(CACHE_PREFIX + selection, { value: value, fetchedAt: new Date(nowMs).toISOString(), source: selection, schemaVersion: 1 });
+    const rec = { value: value, fetchedAt: new Date(nowMs).toISOString(), source: selection, schemaVersion: 1 };
+    if (chunked(selection)) chunkWrite(gm, CACHE_PREFIX + selection, CACHE_PREFIX + selection, rec, nowMs); else gm.set(CACHE_PREFIX + selection, rec);
   }
   // 0.3.0: the race panel only needs the own Torn ID that user/basic gave earlier. It never calls; an old record is fine, the ID does not change.
   function readOwnId() {
@@ -3987,7 +3996,7 @@ function createStore(gm) {
   // 0.4.0: a record whatever its age (for the STALE line of the Cars panel); null when there is none or it is not valid.
   function peek(selection) {
     let rec = null;
-    try { rec = gm.get(CACHE_PREFIX + selection, null); } catch (e) { rec = null; }
+    try { rec = cacheGet(selection); } catch (e) { rec = null; }
     const tm = isPlainObject(rec) && typeof rec.fetchedAt === 'string' ? Date.parse(rec.fetchedAt) : NaN;
     if (!isPlainObject(rec) || rec.schemaVersion !== 1 || rec.source !== selection || Number.isNaN(tm)) return null;
     return validateSelection(selection, rec.value).ok ? { fetchedAtMs: tm } : null;
@@ -4019,7 +4028,7 @@ function createStore(gm) {
   }
   function clearUserData() { gm.del(CACHE_PREFIX + 'user/basic'); gm.del(CACHE_PREFIX + 'user/faction'); gm.del(CACHE_PREFIX + 'user/enlistedcars'); }
   function clearAll() {
-    for (const s of CACHE_SELECTIONS) gm.del(CACHE_PREFIX + s);
+    for (const s of CACHE_SELECTIONS) cacheDel(s);
     gm.del(TRACK_STORE);
   }
   function trackFor(carId) {
@@ -4859,6 +4868,113 @@ function viewsLoadStored(gm) {
   return rec;
 }
 
+// 0.7.10: the same storage in parts for the two other big values (Torn PDA keeps no script value over about 10-50 KB and says nothing when it does not): the Torn track records
+// (ksrl.v1.records, up to about 34 500 characters) and racing/carupgrades (ksrl.v1.cache.racing/carupgrades, about 42 000). Each has its own name space: <name>.idx = the index
+// { schemaVersion: 1, parts, length, sum, writtenAt } (written LAST) and <name>.part.0 ... part.N-1 of at most 8 000 characters. The value is read back after the write; when the storage did
+// not keep it, a copy (the text) stays in memory for this page load and the panels say "not saved (kept for this page only)". The old single value is read once, written in parts and removed
+// only when the parts have been read back. Nothing is removed that was not replaced.
+const CHUNK_SCHEMA = 1;
+const CHUNK_STATE = new WeakMap();                 // per storage object: name space -> { memText: JSON text of the copy in memory | null, saved: true | false | null, migrationTried: boolean }
+function chunkSt(gm, ns) {
+  let m = CHUNK_STATE.get(gm);
+  if (!m) { m = {}; CHUNK_STATE.set(gm, m); }
+  return m[ns] || (m[ns] = { memText: null, saved: null, migrationTried: false });
+}
+function chunkIdxKey(ns) { return ns + '.idx'; }
+function chunkPartKey(ns, i) { return ns + '.part.' + i; }
+function chunkReadIndex(gm, ns) {
+  const v = viewsGmGet(gm, chunkIdxKey(ns));
+  if (!isPlainObject(v) || v.schemaVersion !== CHUNK_SCHEMA || !Number.isInteger(v.parts) || v.parts < 1 || v.parts > VIEWS_PARTS_MAX || !Number.isInteger(v.length) || v.length < 1 || !Number.isInteger(v.sum) || v.sum < 0) return null;
+  return v;
+}
+// The stored text put together and checked (every part there, the length and the sum right). null = none or not whole. No side effects.
+function chunkReadText(gm, ns) {
+  const idx = chunkReadIndex(gm, ns);
+  if (idx === null) return null;
+  const chunks = [];
+  for (let i = 0; i < idx.parts; i++) {
+    const p = viewsGmGet(gm, chunkPartKey(ns, i));
+    if (typeof p !== 'string' || p.length === 0 || p.length > VIEWS_PART_MAX) return null;
+    chunks.push(p);
+  }
+  const text = chunks.join('');
+  if (text.length !== idx.length || viewsSum(text) !== idx.sum) return null;
+  return text;
+}
+// The index and all parts that can be found (the index says how many; after it, parts are removed while they are there: what a cut-short write left).
+function chunkClearNew(gm, ns) {
+  const idx = chunkReadIndex(gm, ns);
+  viewsGmDel(gm, chunkIdxKey(ns));
+  const n = idx === null ? 0 : idx.parts;
+  for (let i = 0; i < n; i++) viewsGmDel(gm, chunkPartKey(ns, i));
+  for (let i = n; i < VIEWS_PARTS_MAX && viewsGmGet(gm, chunkPartKey(ns, i)) !== null; i++) viewsGmDel(gm, chunkPartKey(ns, i));
+}
+// Everything of the value: the old single value (oldKey, or null), the index and all parts, and the copy in memory.
+function chunkClear(gm, ns, oldKey) {
+  if (oldKey) viewsGmDel(gm, oldKey);
+  chunkClearNew(gm, ns);
+  const st = chunkSt(gm, ns);
+  st.memText = null;
+  st.saved = null;
+}
+// Writes the text in parts and reads it back at once. true = it came back whole; false = it did not (the parts are removed again, nothing throws).
+function chunkStoreText(gm, ns, text, nowMs) {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  const was = chunkReadIndex(gm, ns);
+  const parts = viewsSplit(text);
+  if (parts.length > VIEWS_PARTS_MAX) return false;
+  let ok = false;
+  try {
+    viewsGmDel(gm, chunkIdxKey(ns));            // while the parts are written there is no index: a write that is cut short never looks whole
+    for (let i = 0; i < parts.length; i++) gm.set(chunkPartKey(ns, i), parts[i]);
+    gm.set(chunkIdxKey(ns), { schemaVersion: CHUNK_SCHEMA, parts: parts.length, length: text.length, sum: viewsSum(text), writtenAt: nowMs });     // the index LAST
+    for (let i = parts.length; i < Math.max(was === null ? 0 : was.parts, parts.length); i++) viewsGmDel(gm, chunkPartKey(ns, i));          // parts of an earlier, longer value
+    for (let i = parts.length; i < VIEWS_PARTS_MAX && viewsGmGet(gm, chunkPartKey(ns, i)) !== null; i++) viewsGmDel(gm, chunkPartKey(ns, i));
+    ok = chunkReadText(gm, ns) === text;        // read back: what was written is what comes back
+  } catch (e) { ok = false; }
+  if (!ok) chunkClearNew(gm, ns);
+  return ok;
+}
+// Stores a value (JSON). true = it came back from the storage whole (the old single value is removed then, not before); false = it did not: the copy stays in memory for this page.
+function chunkWrite(gm, ns, oldKey, value, nowMs) {
+  const st = chunkSt(gm, ns);
+  let text = null;
+  try { text = JSON.stringify(value); } catch (e) { text = null; }
+  if (typeof text !== 'string') return false;
+  const ok = chunkStoreText(gm, ns, text, nowMs);
+  st.saved = ok;
+  if (ok) { st.memText = null; if (oldKey) viewsGmDel(gm, oldKey); } else st.memText = text;
+  return ok;
+}
+// The stored value (parts put together and parsed); null = none. Whatever is not whole is removed (index and parts).
+function chunkLoad(gm, ns) {
+  if (viewsGmGet(gm, chunkIdxKey(ns)) === null) return null;
+  const text = chunkReadText(gm, ns);
+  let v = null;
+  if (text !== null) { try { v = JSON.parse(text); } catch (e) { v = null; } }
+  if (v === null || typeof v !== 'object') { chunkClearNew(gm, ns); return null; }
+  return v;
+}
+// The value: the stored parts, else the copy in memory of this page load, else the old single value (valid(old) must say yes; it is then written in parts, once per page load and storage).
+function chunkRead(gm, ns, oldKey, valid) {
+  const stored = chunkLoad(gm, ns);
+  if (stored !== null) return stored;
+  const st = chunkSt(gm, ns);
+  if (st.memText !== null) { try { return JSON.parse(st.memText); } catch (e) { st.memText = null; } }
+  const old = oldKey ? viewsGmGet(gm, oldKey) : null;
+  if (old === null || !valid(old)) return old;
+  if (!st.migrationTried) { st.migrationTried = true; chunkWrite(gm, ns, oldKey, old, Date.now()); }
+  return old;
+}
+// What the panels say when a value could not be kept in storage (Details): one line per value.
+function storageNoteRows(gm) {
+  const rows = [];
+  if (chunkSt(gm, RECORDS_STORE).saved === false) rows.push('records · not saved (kept for this page only)');
+  if (chunkSt(gm, CARUPGRADES_NS).saved === false) rows.push('parts · not saved (kept for this page only)');
+  return rows;
+}
+const CARUPGRADES_NS = 'ksrl.v1.cache.racing/carupgrades';
+
 // A record (stored or kept in memory) checked against the player: bound to the Torn ID, every view checked again (what is in storage is not trusted). null = not valid.
 function viewsCheckRecord(rec, ownId, nowMs) {
   if (!isPlainObject(rec) || rec.schemaVersion !== 1 || rec.source !== 'views/get' || rec.tornId !== ownId || !Number.isFinite(rec.fetchedAt) || rec.fetchedAt > nowMs + 60000) return null;
@@ -5197,12 +5313,14 @@ const RECORDS_USE_MAX_MS = 7 * 24 * HOUR;           // a record older than this 
 const RECORDS_RETRY_MS = 15 * 60 * 1000;            // after a failed call: no new round for this long
 
 // The stored records, checked by the engine (restoreRecordsStore). Anything unexpected = an empty store (everything is fetched again); nothing else is deleted.
+// 0.7.10: kept in parts (chunkRead: the stored parts, else the copy in memory, else the single value of 0.7.9 and older, which is written in parts and removed when they read back whole)
 function recordsReadStore(gm) {
   let raw = null;
-  try { raw = gm.get(RECORDS_STORE, null); } catch (e) { raw = null; }
+  try { raw = chunkRead(gm, RECORDS_STORE, RECORDS_STORE, function (v) { return KSRL.restoreRecordsStore(v) !== null; }); } catch (e) { raw = null; }
   const r = raw === null || raw === undefined ? null : KSRL.restoreRecordsStore(raw);
   return r ? r.store : KSRL.emptyRecordsStore();
 }
+function recordsWriteStore(gm, store, nowMs) { return chunkWrite(gm, RECORDS_STORE, RECORDS_STORE, store, nowMs); }
 function recordsStamp(fetchedAt, nowMs, maxMs) {
   const t = Date.parse(fetchedAt);
   return !Number.isNaN(t) && t <= nowMs + 60000 && nowMs - t <= maxMs;
@@ -5243,7 +5361,7 @@ function createRecordsReader(deps) {
   function notify() { for (const f of listeners) { try { f(); } catch (e) { /* a broken listener never stops the reading */ } } }
   function out(kind, loaded) { return { kind: kind, loaded: loaded || 0 }; }
   function cancel() { gen++; client.cancel(); }                       // a round on its way is dropped: nothing more is called, nothing more is stored
-  function clearAll() { gen++; client.cancel(); gm.del(RECORDS_STORE); nextAllowedMs = 0; notify(); }
+  function clearAll() { gen++; client.cancel(); chunkClear(gm, RECORDS_STORE, RECORDS_STORE); nextAllowedMs = 0; notify(); }
 
   async function run(ctx) {
     if (!ctx || !Array.isArray(ctx.classes) || !Array.isArray(ctx.trackIds) || ctx.classes.length === 0 || ctx.trackIds.length === 0) return out('NONE');
@@ -5275,7 +5393,7 @@ function createRecordsReader(deps) {
         const res = await client.loadRecords(key, t.cls, [t.id], new Set(), {
           onTrackRecords: function (trackId, records, iso) {
             if (stale()) return;
-            gm.set(RECORDS_STORE, KSRL.applyTrackRecords(recordsReadStore(gm), t.cls, trackId, records, iso));
+            recordsWriteStore(gm, KSRL.applyTrackRecords(recordsReadStore(gm), t.cls, trackId, records, iso), nowFn());
             loaded++;
           },
         }, {});
@@ -5308,7 +5426,6 @@ const DECIDE_REAL_DIFF_PCT = EQUAL_WITHIN_PCT;   // the medians of two own cars 
 const DECIDE_KEEP_PCT = EQUAL_WITHIN_PCT;        // under this the difference has not shown up in real races: keep what you have
 // Car models that cannot be bought: tournament prizes. 519 = Stormatti Casteon (Kingshade 2026-11-16; source: KS_Racing_Guide_v2.2, "a tournament prize you cannot buy").
 const UNBUYABLE_CAR_ITEM_IDS = { 519: 'Stormatti Casteon' };
-const BEST_UNKNOWN_OFF_TEXT = 'unknown without KS data — switch on ' + VIEWS_TITLE + '.';
 
 // The tick and the fold "Details & settings": anything that does not look right is OFF / closed (fail-closed: garbage never switches the chase on).
 // Missing = OFF / closed (migration from 0.7.0 and 0.7.1: they stored { schemaVersion: 1, chase } without detailsOpen). 0.7.2: detailsOpen, one for all panels.
@@ -5385,15 +5502,15 @@ function factionDataNote(reasons, end) {
 }
 
 function decidePctText(p, chase) { return Math.abs(p).toFixed(chase ? 2 : 1) + ' %'; }
-// "x.x % slower"; under 0.5 % (and no chase) the difference has not shown up in races: "same speed in races"
-// 0.7.6: a NEGATIVE value (the car is faster than the one it is compared with) is never "same speed": "x.x % faster" (the same size as it would be shown, 0.05 % / 0.005 % is what rounds to 0)
-function decideSlower(p, chase) {
-  if (p < 0) {
-    if (chase) return -p < 0.005 ? 'same speed' : decidePctText(p, true) + ' faster';
-    return -p < 0.05 ? 'same speed in races' : decidePctText(p, false) + ' faster';
-  }
-  if (chase) return p < 0.005 ? 'same speed' : decidePctText(p, true) + ' slower';
-  return p < DECIDE_KEEP_PCT ? 'same speed in races' : decidePctText(p, false) + ' slower';
+// 0.7.10: "x.x % slower" / "x.x % faster"; a gap under the limit has not shown up in races: "same speed (0.01 % slower)" / "same speed (0.02 % faster)" - the real percentage stays
+// in view, in plain text (never red or green). The limit is the larger of EQUAL_WITHIN_PCT (0.5 %) and the margin of the model on the track (margin, in %; 0 or missing = none).
+// Two decimals with the tick "Chase track records"; one decimal without it, but two when one decimal would round to 0.0. Under 0.005 % it is just "same speed".
+function decideSlower(p, chase, margin) {
+  const limit = Math.max(DECIDE_KEEP_PCT, typeof margin === 'number' && Number.isFinite(margin) ? margin : 0);
+  const a = Math.abs(p);
+  if (a < 0.005) return 'same speed';
+  if (a < limit) return 'same speed (' + a.toFixed(chase || a < 0.05 ? 2 : 1) + ' % ' + (p < 0 ? 'faster' : 'slower') + ')';
+  return decidePctText(p, chase) + (p < 0 ? ' faster' : ' slower');
 }
 
 // track: { id, title }. laps: the laps of the race, or null (then the official laps of the track: the group with the most races in track_models).
@@ -5426,8 +5543,6 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     L = g0.laps;
   }
   out.laps = L;
-  const p10Of = new Map();
-  for (const g of tmTrack) if (g.laps === L && (!p10Of.has(g.car_item_id) || g.p10 < p10Of.get(g.car_item_id).p10)) p10Of.set(g.car_item_id, g);
 
   // ---- the model: the exactly fastest build of a car model on this track
   const rcById = new Map();
@@ -5453,18 +5568,30 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   let best = null;
   if (data.records && isPlainObject(data.records.classes)) {
     let rb = null;
-    // 0.7.7: only the records of the class of the RACE (the highest allowed class). Lower classes never give BEST: where every record of the race class is a prize car
-    // that cannot be bought (Speedway, Convict, Uptown: five Stormatti Casteon), the next record down is a class B car that is not even allowed to be called the best here.
-    for (const cls of raceClass === null ? [] : [raceClass]) {
+    let rbClass = null;
+    const recList = function (cls) {
       const en = data.records.classes[cls];
       const t = en && en.tracks ? en.tracks[String(tid)] : null;
-      for (const r of t && Array.isArray(t.records) ? t.records : []) {
-        if (r && Number.isInteger(r.car_item_id) && !skip[r.car_item_id] && typeof r.lap_time === 'number' && Number.isFinite(r.lap_time) && r.lap_time > 0 && (rb === null || r.lap_time < rb.lap_time)) rb = r;
+      return (t && Array.isArray(t.records) ? t.records : []).filter(function (r) { return r && Number.isInteger(r.car_item_id) && typeof r.lap_time === 'number' && Number.isFinite(r.lap_time) && r.lap_time > 0; });
+    };
+    // 0.7.7: the records of the class of the RACE (the highest allowed class) come first: where every record of that class is a prize car that cannot be bought (Speedway, Convict, Uptown:
+    // five Stormatti Casteon), the next record down (a class B Bavaria M5) is not the best car there.
+    // 0.7.10: a record of a LOWER allowed class can be BEST only when its lap is faster than the fastest record of the race's own class, prize cars counted (Mudpit class A: the Colina Tanprice
+    // of class B 35.42 s against the fastest class A record 39.93 s). Without any record of the race's own class there is nothing to compare with, and the lower class is not used.
+    let ownFast = null;
+    for (const r of raceClass === null ? [] : recList(raceClass)) if (ownFast === null || r.lap_time < ownFast) ownFast = r.lap_time;
+    for (const cls of KSRL.CLASSES) {
+      if (allowed.indexOf(cls) < 0 || raceClass === null) continue;
+      const lower = cls !== raceClass;
+      if (lower && ownFast === null) continue;
+      for (const r of recList(cls)) {
+        if (skip[r.car_item_id] || (lower && !(r.lap_time < ownFast))) continue;
+        if (rb === null || r.lap_time < rb.lap_time) { rb = r; rbClass = cls; }
       }
     }
     if (rb) {
       const c = rcById.get(rb.car_item_id);
-      best = { source: 'track record', carItemId: rb.car_item_id, name: (c && c.car_item_name) || rb.car_item_name || ('car ' + rb.car_item_id), cls: c ? c.class : null };
+      best = { source: 'track record', carItemId: rb.car_item_id, name: (c && c.car_item_name) || rb.car_item_name || ('car ' + rb.car_item_id), cls: c ? c.class : null, recordClass: rbClass };
     }
   }
   if (best === null) {
@@ -5502,9 +5629,12 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     let pct = null;
     if (best && anyBest.lap !== null && best.lap !== null) pct = (best.lap / anyBest.lap - 1) * 100;
     out.faster = { name: anyBest.name, pct: pct };
+    // 0.7.10: the prize car holds the record and is named as such; BEST (the best car you can BUY) is the next record car, else the best car of the model, and everything is compared with BEST
+    if (anyBest.source === 'track record') out.prize = { carItemId: anyBest.carItemId, name: anyBest.name, source: anyBest.source, recordClass: anyBest.recordClass || raceClass };      // only where it holds a RECORD; by the model alone it stays the line "is faster but can only be won"
   }
   out.best = best;
-  out.ksOff = reasons.track_models === 'KS faction data is off';
+  // 0.7.10: have Torn's track records for this track been fetched at all? (a fetched track with no record is "no track record"; one that was never fetched is "not loaded yet")
+  out.recordsLoaded = !!(data.records && isPlainObject(data.records.classes) && Object.keys(data.records.classes).some(function (c) { const en = data.records.classes[c]; return !!(en && en.tracks && en.tracks[String(tid)] !== undefined); }));
 
   // ---- 1b) YOURS: the best of your own cars in the allowed classes
   const mine = (myCars || []).filter(function (e) { return e && e.is_removed !== true; });
@@ -5523,14 +5653,17 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
       if (est.state !== 'UNKNOWN' && est.lap > 0) lap = est.lap;
     }
     let own = null;                                 // real races with the CURRENT build (the newest snapshot of the car), this track and these laps
+    let ownN = 0;                                   // 0.7.10: how many timed official races the current build has here (for the counter "2 of 3")
     if (cts && L !== null && latest[e.id] !== undefined) {
       const g = cts.groups.find(function (x) { return x.car_id === e.id && x.track_id === tid && x.laps === L && x.official === 1 && x.snap === latest[e.id]; });
       if (g && g.n_timed >= DECIDE_OWN_MIN_RACES && g.median !== null) own = { median: g.median, n: g.n_timed };
+      if (g && Number.isInteger(g.n_timed)) ownN = g.n_timed;
     }
-    const grp = p10Of.get(e.car_item_id) || null;
-    return { car: e, id: e.id, carItemId: e.car_item_id, name: e.car_item_name, code: code, surf: surf, inClass: inClass, lap: lap, own: own, p10: grp ? grp.p10 : null };
+    return { car: e, id: e.id, carItemId: e.car_item_id, name: e.car_item_name, code: code, surf: surf, inClass: inClass, lap: lap, own: own, ownN: ownN };
   });
   out.rows = rows;
+  // 0.7.10: a car of yours (in the class) with 1 or 2 timed official races with its current build on this track and these laps: "2 of 3" - your races count from 3
+  out.ownCounts = rows.filter(function (r) { return r.inClass && r.ownN >= 1 && r.ownN < DECIDE_OWN_MIN_RACES; }).map(function (r) { return { id: r.id, name: r.name, code: r.code, n: r.ownN }; });
   const cands = rows.filter(function (r) { return r.inClass; });
   const hasModel = cands.some(function (r) { return r.lap !== null; });
   const surfaceFirst = surface === 'tarmac' || !hasModel;
@@ -5541,9 +5674,9 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     if (hasModel) {
       if (a.lap !== b.lap) { if (a.lap === null) return false; if (b.lap === null) return true; return a.lap < b.lap; }
     } else {
+      // 0.7.10: no car of yours has a model lap: your own races decide (3 or more with the current build); the top 10 % lap of other drivers is never used for YOURS
       if (a.own && b.own && a.own.median !== b.own.median) return a.own.median < b.own.median;
       if ((a.own !== null) !== (b.own !== null)) return a.own !== null;
-      if (a.p10 !== b.p10) { if (a.p10 === null) return false; if (b.p10 === null) return true; return a.p10 < b.p10; }
     }
     return a.id < b.id;
   }
@@ -5552,21 +5685,31 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     if (yours === null || better(r, yours)) yours = r;
   }
   if (yours && surfaceFirst && yours.surf === 2) { out.allWrong = true; yours = null; }       // every car in the class has the other surface
-  if (yours) out.yours = { id: yours.id, name: yours.name, carItemId: yours.carItemId, code: yours.code, surf: yours.surf, lap: yours.lap, p10: yours.p10, own: yours.own, car: yours.car };
+  // 0.7.10: no model lap for any of your cars and none of them has 3 own races with the current build: nothing to tell them apart with, so YOURS is UNKNOWN. The one exception is no guess:
+  // a car of the car model of BEST with the right surface parts IS the best car (BEST comes from the Torn record), so it is YOURS (Mudpit: your Colina Tanprice DS3 against the record of the Colina Tanprice).
+  if (yours && !hasModel && yours.own === null) {
+    const isBestModel = best ? cands.filter(function (r) { return r.carItemId === best.carItemId && r.surf === 0; }).sort(function (a, b) { return a.id - b.id; })[0] : undefined;
+    if (isBestModel) yours = isBestModel; else { out.yoursUnknown = true; yours = null; }
+  }
+  if (yours) out.yours = { id: yours.id, name: yours.name, carItemId: yours.carItemId, code: yours.code, surf: yours.surf, lap: yours.lap, own: yours.own, car: yours.car };
 
   // ---- 1c) the gap between YOURS and BEST, in %, both from the same source: YOUR OWN races or the model.
   // 0.7.9: never the top 10 % lap of the races of all KS members (other drivers and builds in each car model). Two car models: when BOTH cars are yours and both have own races
   // (the medians of the current build, the same laps) the gap is worked out from those ('your races'); otherwise from the model lap of both ('model'). The same car model: the model.
+  // 0.7.10: margin = the margin of the model on this track for the two classes (the larger tolerance), the limit under which "same speed (x % slower)" is said; your own races have none
+  function tolOf(cls) { const st = KSRL.estimateStatus(model, tid, cls); return typeof st.tolerancePct === 'number' && Number.isFinite(st.tolerancePct) ? st.tolerancePct : 0; }
+  function clsOf(x) { return x.cls || (x.car && x.car.class) || null; }
+  function modelMargin(clsA, clsB) { return Math.max(tolOf(clsA), tolOf(clsB)); }
   function gapBetween(y, ref) {
-    if (y.carItemId === ref.carItemId && y.code === ref.code) return { pct: 0, source: null };
-    if (y.carItemId !== ref.carItemId && y.own && ref.own) return { pct: (y.own.median - ref.own.median) / ref.own.median * 100, source: 'your races' };
-    if (y.lap !== null && ref.lap !== null) return { pct: (y.lap - ref.lap) / ref.lap * 100, source: 'model' };
+    if (y.carItemId === ref.carItemId && y.code === ref.code) return { pct: 0, source: null, margin: 0 };
+    if (y.carItemId !== ref.carItemId && y.own && ref.own) return { pct: (y.own.median - ref.own.median) / ref.own.median * 100, source: 'your races', margin: 0 };
+    if (y.lap !== null && ref.lap !== null) return { pct: (y.lap - ref.lap) / ref.lap * 100, source: 'model', margin: modelMargin(clsOf(y), clsOf(ref)) };
     return null;
   }
   const sameModel = !!(best && yours && yours.carItemId === best.carItemId);
   if (best && yours) {
-    let gap = gapBetween(yours, { carItemId: best.carItemId, code: best.code, own: null, lap: best.lap });      // BEST is a car model, not a car of yours: no own races
-    if (sameModel && best.codeFrom === 'surface' && yours.surf === 0) gap = { pct: 0, source: null };   // all that is known is the surface, and it is right
+    let gap = gapBetween({ carItemId: yours.carItemId, code: yours.code, own: yours.own, lap: yours.lap, cls: yours.car.class }, { carItemId: best.carItemId, code: best.code, own: null, lap: best.lap, cls: best.cls });      // BEST is a car model, not a car of yours: no own races
+    if (sameModel && best.codeFrom === 'surface' && yours.surf === 0) gap = { pct: 0, source: null, margin: 0 };   // all that is known is the surface, and it is right
     out.gap = gap;
     out.have = gap !== null && gap.pct <= 0;
     // 0.7.1 (Kingshade): the same car model with the same surface and under 0.5 % apart counts as having it (no tick); with the tick the exact code is needed
@@ -5576,6 +5719,7 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
 
   // ---- 1d) the recommendation
   const g = out.gap ? out.gap.pct : null;
+  const gm = out.gap && typeof out.gap.margin === 'number' ? out.gap.margin : 0;
   const src = out.gap && out.gap.source ? out.gap.source : 'model';
   // which parts turn a car of the best model into the best build (gearbox, turbo, surface ...)
   function swapsFor(c) {
@@ -5602,13 +5746,13 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
       if (r.carItemId !== best.carItemId || !r.inClass || r.surf === 2) continue;
       if (smc === null || lapOf(r) < lapOf(smc) || (lapOf(r) === lapOf(smc) && r.id < smc.id)) smc = r;
     }
-    if (smc) out.sameModelCar = { id: smc.id, name: smc.name, carItemId: smc.carItemId, code: smc.code, surf: smc.surf, lap: smc.lap, p10: smc.p10, own: smc.own, car: smc.car, swaps: swapsFor(smc.car) };
+    if (smc) out.sameModelCar = { id: smc.id, name: smc.name, carItemId: smc.carItemId, code: smc.code, surf: smc.surf, lap: smc.lap, own: smc.own, car: smc.car, swaps: swapsFor(smc.car) };
   }
   if (best && yours) {
     if (isChase) {
       if (out.have) out.rec = { kind: 'chase-ok', text: 'This is the fastest build here: ' + nameCode(yours.name, yours.code) + '.' };
       else if (g === null) out.rec = { kind: 'chase', text: 'The exact fastest build here is ' + best.code + '.' };
-      else if (!sameModel) out.rec = { kind: 'chase', text: 'Your ' + nameCode(yours.name, yours.code) + ' is ' + decideSlower(g, true) + ' than the ' + nameCode(best.name, best.code) + ' (' + src + ').' };
+      else if (!sameModel) out.rec = { kind: 'chase', text: 'Your ' + nameCode(yours.name, yours.code) + ' is ' + decideSlower(g, true, gm) + ' than the ' + nameCode(best.name, best.code) + ' (' + src + ').', repeatsGap: true };      // 0.7.10: the row above says the same
       // 0.7.2: the same model with another build says all of it on row 2 of Change car ("You have the car, not this build ... To match it: ..."); no row of its own
     } else if (!out.have) {
       if (sameModel) {
@@ -5617,17 +5761,21 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
         else out.rec = { kind: 'build', text: 'The fastest build here is ' + best.code + '.' };
       } else if (g !== null && g < DECIDE_KEEP_PCT) out.rec = { kind: 'close', text: 'The ' + best.name + ' would be too little faster to show in races. Keep your car.' };
       else if (yours.surf !== 0 && (surface === 'dirt' || surface === 'tarmac')) out.rec = { kind: 'surface', text: 'Fit ' + surface + ' parts (' + (surface === 'dirt' ? 'D' : 'T') + ') on your ' + yours.name + ' to go faster here.' };
-      else if (g !== null) out.rec = { kind: 'other', text: 'A ' + nameCode(best.name, best.code) + ' would be ' + decidePctText(g, false) + ' faster than your ' + yours.name + '.' };
+      else if (g !== null) out.rec = { kind: 'other', text: 'A ' + nameCode(best.name, best.code) + ' would be ' + decidePctText(g, false) + ' faster than your ' + yours.name + '.', repeatsGap: true };      // 0.7.10: the row above says the same
     }
   }
 
   // ---- why this is the answer, in words
-  if (!best) out.why = 'No best car for ' + title + ' could be found: ' + (reasons.track_models || 'too few KS races') + ' and the model has no estimate here.';
+  // 0.7.10: a prize car holds the record: the Why says so and names the car you can buy; a record of a lower class says why it counts; "not loaded yet" is not "no track record"
+  if (out.prize) out.why = title + ': the class ' + out.prize.recordClass + ' record is held by the ' + out.prize.name + ', a prize car. Best you can buy: ' + (best ? best.name + ' (' + best.source + ')' : 'none known yet') + '.';
+  else if (!best) out.why = 'No best car for ' + title + ' could be found: ' + (out.recordsLoaded ? 'there is no track record for class ' + raceClass : 'Torn track records are not loaded yet') + ' and the model has no estimate here.';
+  else if (best.source === 'track record' && best.recordClass !== raceClass) out.why = 'Torn track record: fastest ' + best.name + ' in class ' + best.recordClass + ' on ' + title + ' — faster than every class ' + raceClass + ' record.';
   else if (best.source === 'track record') out.why = 'Torn track record: fastest ' + best.name + ' in class ' + raceClass + ' on ' + title + '.';
-  else out.why = title + ' has no track record for class ' + raceClass + ' — based on the model.';
+  else if (out.recordsLoaded) out.why = title + ' has no track record for class ' + raceClass + ' — based on the model.';
+  else out.why = title + ': Torn track records not loaded yet — based on the model.';
 
   // ---- the badges on your cars in Torn's list
-  const yref = yours ? { carItemId: yours.carItemId, code: yours.code, own: yours.own, lap: yours.lap } : null;
+  const yref = yours ? { carItemId: yours.carItemId, code: yours.code, own: yours.own, lap: yours.lap, cls: yours.car.class } : null;
   for (const r of rows) {
     const key = String(r.id);
     // 0.7.2: the green mark says "BEST ..." only when this car really is the best here: without the tick the same car model as BEST with the tick of the answer (the same surface, under 0.5 %),
@@ -5646,9 +5794,9 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
       // 0.7.9: two car models and both cars are yours with own races: those decide (gapBetween, 'your races'), the way YOURS itself is chosen (better)
       let gp = null;
       if (yours && r.carItemId !== yours.carItemId && r.own && yours.own) gp = gapBetween(r, yref);
-      else if (yours && r.lap !== null && yours.lap !== null) gp = { pct: (r.lap - yours.lap) / yours.lap * 100, source: 'model' };
+      else if (yours && r.lap !== null && yours.lap !== null) gp = { pct: (r.lap - yours.lap) / yours.lap * 100, source: 'model', margin: modelMargin(clsOf(r), clsOf(yours)) };
       else if (yref) gp = gapBetween(r, yref);
-      const phrase = gp === null ? 'no estimate' : decideSlower(gp.pct, isChase);
+      const phrase = gp === null ? 'no estimate' : decideSlower(gp.pct, isChase, gp.margin);
       out.badges[key] = dc + phrase;
       out.badgeKinds[key] = / slower$/.test(phrase) ? 'bad' : 'plain';      // 0.7.2: a car that makes the time worse is red
     }
@@ -5667,6 +5815,16 @@ function slowerSegs(before, phrase, after) {
   if (after) segs.push(ansT(after));
   return segs;
 }
+// 0.7.10: "... — <phrase> (<source>)." The phrase "same speed (0.3 % slower)" already has its bracket: the source goes inside it, "same speed (0.3 % slower, model)".
+function gapSegs(before, phrase, src, tail) {
+  if (/\)$/.test(phrase)) return slowerSegs(before, phrase.replace(/\)$/, ', ' + src + ')'), tail);
+  return slowerSegs(before, phrase, ' (' + src + ')' + tail);
+}
+// 0.7.10: the label of a prize car that holds the record, and of the car you can buy instead
+function prizeLabel(d) { return d.prize.name + ' (prize car, track record)'; }
+function buyLabel(d) { return d.best ? bestLabel(d) + (d.best.codeNote ? ' (' + d.best.codeNote + ')' : '') : 'none known yet'; }
+// 0.7.10: "Echo R8 DS3 #1500001 on Stone Park: 2 of 3 races with this build — your races count from 3"
+function ownCountText(d, c) { return nameCode(c.name, c.code) + ' #' + c.id + ' on ' + d.trackTitle + ': ' + c.n + ' of ' + DECIDE_OWN_MIN_RACES + ' races with this build — your races count from ' + DECIDE_OWN_MIN_RACES; }
 // 0.7.2: in any free text of a row "x.x % faster" is green and "x.x % slower" is red (the time gets better / worse); "same speed" and "as fast as" have no colour
 function pctSegs(text) {
   const out = [];
@@ -5674,6 +5832,7 @@ function pctSegs(text) {
   let last = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
+    if (/same speed \($/.test(text.slice(0, m.index))) continue;      // 0.7.10: inside "same speed (0.3 % slower)": plain text, never red or green
     if (m.index > last) out.push(ansT(text.slice(last, m.index)));
     out.push(/faster$/.test(m[0]) ? ansT(m[0], true) : ansRed(m[0]));
     last = m.index + m[0].length;
@@ -5688,7 +5847,9 @@ function bestLabel(d) { return d.best ? nameCode(d.best.name, d.best.code) : nul
 function changeAnswerRows(d, ctx) {
   const rows = [];
   const add = function (cls, segs, detail) { rows.push(detail ? { cls: 'ksrl-ans ' + cls, segs: segs, detail: true } : { cls: 'ksrl-ans ' + cls, segs: segs }); };
-  if (!d.best) add('ksrl-ans-head', [ansT(d.ksOff ? 'Best car for ' + d.trackTitle + ': ' + BEST_UNKNOWN_OFF_TEXT : 'No best car known for ' + d.trackTitle + ' yet.')]);
+  // 0.7.10: where a prize car holds the record both are named: the prize car, and the best car you can buy (YOURS and the gaps are compared with that one)
+  if (d.prize) add('ksrl-ans-head', [ansT('Best car for ' + d.trackTitle + ': ' + prizeLabel(d) + ' · Best you can buy: ' + buyLabel(d))]);
+  else if (!d.best) add('ksrl-ans-head', [ansT('No best car known for ' + d.trackTitle + ' yet.')]);
   else add('ksrl-ans-head', [ansT('Best car for ' + d.trackTitle + ': ' + bestLabel(d) + (d.best.codeNote ? ' (' + d.best.codeNote + ')' : ''))]);
   if (d.best) {
     const y = d.yours;
@@ -5702,26 +5863,28 @@ function changeAnswerRows(d, ctx) {
     } else if (y && d.best.carItemId === y.carItemId) {
       // 0.7.2: the same car model, another build: you DO have the car
       const tail = d.chase && d.swaps.length ? ' To match it: ' + d.swaps.map(function (s) { return s.name + ', ' + s.points + ' RP'; }).join('; ') + '.' : '';
-      if (d.gap) add('ksrl-ans-line', slowerSegs('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase), ' (' + (d.gap.source || 'model') + ').' + tail));
+      if (d.gap) add('ksrl-ans-line', gapSegs('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.' + tail));
       else add('ksrl-ans-line', [ansT('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below).' + tail)]);
     } else if (y && d.sameModelCar) {
       // 0.7.6: you have a car of the best model, but it is not built up for this track yet; until it is, the answer is your best car
       const s = d.sameModelCar;
       const tail = d.chase && s.swaps.length ? ' To match it: ' + s.swaps.map(function (x) { return x.name + ', ' + x.points + ' RP'; }).join('; ') + '.' : '';
       const before = 'You have the car, not the build: your ' + nameCode(s.name, s.code) + ' #' + s.id + ' is not built up for ' + d.trackTitle + ' yet. Until it is, use your ' + nameCode(y.name, y.code) + ' (green below)';
-      if (d.gap) add('ksrl-ans-line', slowerSegs(before + ' — ', decideSlower(d.gap.pct, d.chase), ' (' + (d.gap.source || 'model') + ').' + tail));
+      if (d.gap) add('ksrl-ans-line', gapSegs(before + ' — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.' + tail));
       else add('ksrl-ans-line', [ansT(before + '.' + tail)]);
     } else if (y) {
-      if (d.gap) add('ksrl-ans-line', slowerSegs('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase), ' (' + (d.gap.source || 'model') + ').'));
+      if (d.gap) add('ksrl-ans-line', gapSegs('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.'));
       else add('ksrl-ans-line', [ansT('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below).')]);
     } else if (d.allWrong) add('ksrl-ans-line', [ansT('You do not have it. None of your cars has ' + d.surface + ' parts, which ' + d.trackTitle + ' needs.')]);
+    else if (d.yoursUnknown) add('ksrl-ans-line', [ansT('Yours: UNKNOWN — no estimate for your cars here yet.')]);      // 0.7.10: no model lap and fewer than 3 own races: never a guess from other drivers' laps
     else add('ksrl-ans-line', [ansT('You do not have it. None of your cars is in a class this race lets in.')]);
   }
+  for (const c of d.ownCounts || []) add('ksrl-ans-line ksrl-ans-count', [ansT(ownCountText(d, c))]);      // 0.7.10: "2 of 3 races with this build"
   // a Why that says STALE is a warning and stays in view (fail-closed); every other Why sits under "Details & settings"
   add('ksrl-ans-why', [ansT('Why: ' + d.why)], !/STALE/.test(d.why));
   const fl = fasterLine(d);
   if (fl) add('ksrl-ans-rec', pctSegs(fl), true);
-  if (d.rec) add('ksrl-ans-rec', pctSegs(d.rec.text), true);
+  if (d.rec && !d.rec.repeatsGap) add('ksrl-ans-rec', pctSegs(d.rec.text), true);      // 0.7.10: the distance between YOURS and BEST is said once, in the line above
   return rows;
 }
 
@@ -5737,10 +5900,12 @@ function fasterLine(d) {
 function listAnswerRows(decs) {
   return decs.map(function (d) {
     const y = d.yours;
-    const head = d.trackTitle + ' (' + d.surface + ') · Best: ' + (d.best ? bestLabel(d) : (d.ksOff ? BEST_UNKNOWN_OFF_TEXT : 'unknown')) + ' · ';
+    const bestPart = d.prize ? 'Best: ' + prizeLabel(d) + ' · Best you can buy: ' + buyLabel(d) : (d.best ? 'Best: ' + bestLabel(d) : 'No best car known for ' + d.trackTitle + ' yet.');
+    const head = d.trackTitle + ' (' + d.surface + ') · ' + bestPart + ' · ';
     let segs;
     if (d.have) segs = [ansT(head), ansT('✔ Yours: ' + nameCode(y.name, y.code) + (d.haveWithin ? ' (as fast as ' + d.best.code + ' in races)' : ''), true)];
-    else if (y) segs = d.gap ? slowerSegs(head + 'Yours: ' + nameCode(y.name, y.code) + ', ', decideSlower(d.gap.pct, d.chase), '') : [ansT(head + 'Yours: ' + nameCode(y.name, y.code))];
+    else if (y) segs = d.gap ? slowerSegs(head + 'Yours: ' + nameCode(y.name, y.code) + ', ', decideSlower(d.gap.pct, d.chase, d.gap.margin), '') : [ansT(head + 'Yours: ' + nameCode(y.name, y.code))];
+    else if (d.yoursUnknown) segs = [ansT(head + 'Yours: UNKNOWN — no estimate for your cars here yet')];
     else segs = [ansT(head + 'Yours: none')];
     return { cls: 'ksrl-ans ksrl-ans-track', segs: segs };
   });
@@ -5748,7 +5913,7 @@ function listAnswerRows(decs) {
 
 // The sources behind each track of Your Cars, for "Show the data"
 function listSourceLines(decs) {
-  return decs.map(function (d) { return d.trackTitle + ': ' + d.why + (d.gap && d.gap.source ? ' Compared by ' + d.gap.source + '.' : '') + (fasterLine(d) ? ' ' + fasterLine(d) : ''); });
+  return decs.map(function (d) { return (d.why.indexOf(d.trackTitle) === 0 ? '' : d.trackTitle + ': ') + d.why + (d.gap && d.gap.source ? ' Compared by ' + d.gap.source + '.' : '') + (fasterLine(d) ? ' ' + fasterLine(d) : '') + (d.ownCounts || []).map(function (c) { return ' ' + ownCountText(d, c) + '.'; }).join(''); });
 }
 
 // Parts & Modifications: ONE sentence for the chosen car and track. view = computePartsView/computeDirtBuildView. ctx: { carName, fittedCode, trackTitle, chase, byId (partsById), fittedIds }
@@ -5758,6 +5923,57 @@ function partsAnswer(view, ctx) {
   if (a === null) return null;
   if (!a.segs) a.segs = [ansT(a.text)];
   return a;
+}
+// 0.7.10: what to buy with the racing points you have now. view = computePartsView (OK / LOW_CONFIDENCE, not the dirt view); ctx: { car (racing/cars item), cls (class of the car), fittedIds,
+// byId (partsById), racingPoints (integer = "Racing points on this page", else UNKNOWN), trackId, model (optional) }. Only parts that make the lap shorter on this track by the model; in the order of the
+// gain per racing point (as the next buy of the panel); a part that does not fit what is left is skipped and the next one is tried. Safety parts and Uprated Gaskets are never advised.
+// -> { kind: 'unknown' | 'none' | 'nofit' | 'buy', text, segs, picks, points, cash, gainPct } | null (nothing to say: no view, the dirt view, nothing to buy)
+const BUY_ADVICE_NEVER_NAMES = ['Uprated Gaskets'];
+function buyAdvice(view, ctx) {
+  if (!view || view.state === 'UNKNOWN' || view.dirt === true || !ctx) return null;
+  const n = ctx.racingPoints;
+  if (!Number.isInteger(n)) return { kind: 'unknown', text: 'With your RP: UNKNOWN (racing points not on this page)', segs: [ansT('With your RP: UNKNOWN (racing points not on this page)')], picks: [], points: 0, cash: 0, gainPct: 0 };
+  if (n <= 0) return { kind: 'none', text: 'No RP to spend.', segs: [ansT('No RP to spend.')], picks: [], points: 0, cash: 0, gainPct: 0 };
+  const byId = ctx.byId;
+  const pool = [];
+  for (const c of view.buyCandidates) {
+    const u = byId.get(c.id);
+    if (!u || u.category === 'Safety' || BUY_ADVICE_NEVER_NAMES.indexOf(u.name) >= 0 || !(c.gainPct > 0)) continue;
+    pool.push(c);
+  }
+  if (pool.length === 0) return null;
+  pool.sort(function (a, b) {
+    const pa = a.gainPctPerPoint === null ? Infinity : a.gainPctPerPoint;
+    const pb = b.gainPctPerPoint === null ? Infinity : b.gainPctPerPoint;
+    if (pa !== pb) return pa > pb ? -1 : 1;
+    return (a.points - b.points) || (a.cash - b.cash) || (a.id - b.id);
+  });
+  let left = n;
+  const picks = [];
+  for (const c of pool) if (c.points <= left) { picks.push(c); left -= c.points; }
+  if (picks.length === 0) {
+    const cheapest = pool.reduce(function (m, c) { return c.points < m ? c.points : m; }, Infinity);
+    const t = 'With your ' + n + ' RP: nothing fits yet — the cheapest useful part costs ' + cheapest + ' RP.';
+    return { kind: 'nofit', text: t, segs: [ansT(t)], picks: [], points: 0, cash: 0, gainPct: 0 };
+  }
+  const points = picks.reduce(function (sum, c) { return sum + c.points; }, 0);
+  const cash = picks.reduce(function (sum, c) { return sum + c.cash; }, 0);
+  // the gain of all of them together: the model lap of the fitted build against the one with the parts bought (one part per subcategory)
+  let gain = picks.reduce(function (sum, c) { return sum + c.gainPct; }, 0);
+  try {
+    const model = ctx.model || KSRL.LAP_MODEL;
+    const fitted = (ctx.fittedIds || []).map(function (id) { return byId.get(id); }).filter(function (u) { return !!u; });
+    const subs = new Set(picks.map(function (c) { return byId.get(c.id).subcategory; }));
+    const after = fitted.filter(function (u) { return !subs.has(u.subcategory); }).concat(picks.map(function (c) { return byId.get(c.id); }));
+    const lapOf = function (parts) { const e = KSRL.estimateFromStats(model, ctx.trackId, ctx.cls, KSRL.computeFinalStats(ctx.car.stats, parts)); return e.state === 'UNKNOWN' ? null : e.lap; };
+    const l0 = lapOf(fitted);
+    const l1 = lapOf(after);
+    if (l0 !== null && l1 !== null && l0 > 0) gain = (l0 - l1) / l0 * 100;
+  } catch (e) { /* the sum of the single gains stays */ }
+  const head = 'With your ' + n + ' RP: buy ' + picks.map(function (c) { return c.name + ' (' + c.points + ')'; }).join(', ') + ' → ';
+  const faster = Math.max(0, gain).toFixed(1) + ' % faster';
+  const tail = ' per lap' + (cash > 0 ? ' · ' + fmtCash(cash) : '');
+  return { kind: 'buy', text: head + faster + tail, segs: [ansT(head), ansT(faster, true), ansT(tail)], picks: picks, points: points, cash: cash, gainPct: gain };
 }
 // "Weight Reduction": the category of a part in racing/carupgrades (the same name as Torn's square), or null
 function partCategory(ctx, id) { const u = ctx.byId.get(id); return u && typeof u.category === 'string' && u.category !== '' ? u.category : null; }
@@ -6249,6 +6465,7 @@ function boot() {
     for (const e of (extra && extra.pre) || []) det.box.appendChild(e);
     const lastRead = viewsLastReadText(views.snapshot(), deps.now());       // 0.7.7: the Parts panel has no switch of its own (it is in the Cars panel), but shows what the last read of the KS server came to
     if (lastRead !== null) det.box.appendChild(h('div', 'ksrl-row ksrl-legend ksrl-views-lastread', lastRead));
+    for (const t of storageNoteRows(gm)) det.box.appendChild(h('div', 'ksrl-row ksrl-legend ksrl-storage-note', t));      // 0.7.10: records / parts that the storage did not keep
     const foot = h('div', 'ksrl-foot');
     foot.appendChild(h('div', null, 'Estimates come from a fitted model, not from Torn. ' + GAP_NOTE));
     for (const e of (extra && extra.notes) || []) foot.appendChild(e);
@@ -6362,6 +6579,8 @@ function boot() {
       const tuneNow = tuneCode(ui.fittedIds);
       const chosen = ui.trackId === null ? null : d.tracks.find(function (x) { return x.id === ui.trackId; });
       const sentence = ui.trackId === null || !ui.view || !chosen ? null : partsAnswer(ui.view, { carName: d.car.car_item_name, fittedCode: tuneNow, trackTitle: chosen.title, chase: settingsReadChase(gm), byId: partsById(d.upgrades), fittedIds: ui.fittedIds });
+      // 0.7.10: what to buy with the racing points on this page (the top of the panel; nothing for the dirt view, which has no lap times)
+      const buy = ui.trackId === null || !ui.view || !chosen ? null : buyAdvice(ui.view, { car: d.car, cls: d.enlisted.class, fittedIds: ui.fittedIds, byId: partsById(d.upgrades), racingPoints: ui.points, trackId: ui.trackId });
       const dataRows = [];
       const dRow = function (text, cls) { const r = row(text, cls); dataRows.push(r); return r; };
       dRow('Car: ' + d.car.car_item_name + ' (' + (d.enlisted.car_name || '—') + ') · class ' + d.enlisted.class + ' · #' + d.enlisted.id);
@@ -6383,6 +6602,7 @@ function boot() {
       // 0.7.4: "not the best car on any track" is a conclusion; it is only written when the KS faction data it rests on was there and fresh
       if (ui.trackId === null) body.appendChild(row(ui.factionNote || 'Your ' + d.car.car_item_name + ' is not the best car on any track — there is no track to build it for.'));
       else {
+        if (buy) body.appendChild(ansEl(buy.segs, 'ksrl-ans ksrl-ans-buy'));
         if (ui.factionNoteList) body.appendChild(h('div', 'ksrl-facnote', ui.factionNoteList));      // 0.7.5: the Torn record was enough for the list; the KS data note stays, in grey, above the advice
         if (sentence) body.appendChild(ansEl(sentence.segs, 'ksrl-ans ksrl-ans-parts'));
         else body.appendChild(firstRow);
@@ -6576,6 +6796,7 @@ function boot() {
     body.appendChild(alertSlot);
     for (const e of dataEls) det.box.appendChild(e);
     for (const r of footers || []) det.box.appendChild(h('div', 'ksrl-row ksrl-legend', r));
+    for (const t of storageNoteRows(gm)) det.box.appendChild(h('div', 'ksrl-row ksrl-legend ksrl-storage-note', t));      // 0.7.10: records / parts that the storage did not keep
     if (answer) {
       for (const r of answer) if (r.detail) det.box.appendChild(ansLine(r));
       det.box.appendChild(h('div', 'ksrl-ans-note', CODE_LEGEND));
@@ -7134,6 +7355,7 @@ if (typeof document === 'undefined') {
     factionNoteCarsEnd: factionNoteCarsEnd, FACTION_NOTE_CARS_END_RECORDS: FACTION_NOTE_CARS_END_RECORDS, FACTION_NOTE_CARS_END_MIXED: FACTION_NOTE_CARS_END_MIXED,
     createRecordsReader: createRecordsReader, recordsForDecision: recordsForDecision, recordsReadStore: recordsReadStore, recordsFreshIds: recordsFreshIds,
     RECORDS_STORE: RECORDS_STORE, RECORDS_REFRESH_MS: RECORDS_REFRESH_MS, RECORDS_USE_MAX_MS: RECORDS_USE_MAX_MS, RECORDS_RETRY_MS: RECORDS_RETRY_MS,
+    buyAdvice: buyAdvice, recordsReadStore: recordsReadStore, recordsWriteStore: recordsWriteStore, storageNoteRows: storageNoteRows, chunkRead: chunkRead, chunkWrite: chunkWrite, chunkClear: chunkClear, chunkSt: chunkSt, CARUPGRADES_NS: CARUPGRADES_NS,
     decideTrack: decideTrack, decisionData: decisionData, classesFrom: classesFrom, highestClass: highestClass, settingsReadChase: settingsReadChase, settingsSetChase: settingsSetChase,
     changeAnswerRows: changeAnswerRows, listAnswerRows: listAnswerRows, listSourceLines: listSourceLines, partsAnswer: partsAnswer, SETTINGS_STORE: SETTINGS_STORE,
     CHASE_TITLE: CHASE_TITLE, CHASE_TEXT: CHASE_TEXT, CODE_LEGEND: CODE_LEGEND, decideSlower: decideSlower,
