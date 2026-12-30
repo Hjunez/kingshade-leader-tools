@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Racing Lab
 // @namespace    https://github.com/Hjunez/kingshade-leader-tools
-// @version      0.7.8
+// @version      0.7.9
 // @description  Shows the value of each racing part for the car and track you choose, on the Parts & Modifications page of Torn. Display only on the page. Two optional switches, both off until you switch them on: share your own races and cars with Kingshade, and show real race results from the KS server on Change car.
 // @author       Kingshade [4295791]
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Racing_Lab_PC.user.js
@@ -3015,7 +3015,7 @@ const KSRL = (function () {
 })();
 
 /* ksrl-parts BEGIN - pure logic, no DOM, runs in Node the same way as the engine */
-const SCRIPT_VERSION = '0.7.8';
+const SCRIPT_VERSION = '0.7.9';
 // Claude choice 2026-11-09 (TUNE-LIMIT 2026-10-08: ratio/turbo differences of 0.2-0.5 % do not show in real races). Change only on owner decision.
 const EQUAL_WITHIN_PCT = 0.5;
 // 0.6.0: open for every member of faction 48039. Kingshade, Cheese and Schosetta are let in, with no extra call; anyone else is checked once with
@@ -5163,6 +5163,8 @@ function realResultsRows(snap, ctx, nowMs) {
     const bt = p.below_threshold.filter(function (b) { return b.track_id === ctx.trackId && b.car_class === cls && b.laps === laps; });
     const more = bt.reduce(function (sum, b) { return sum + b.models; }, 0);
     if (more > 0) row(mark(stale, [text(more + ' more ' + (more === 1 ? 'model' : 'models') + ' with too little data')]));
+    // 0.7.9: these numbers compare who drives each car model, not the cars: they never choose BEST or the gap between two car models
+    row(mark(stale, [text('Not used to choose a car: different drivers and builds in each car.')]), 'ksrl-rr ksrl-rr-dim');
   });
 
   // c) builds that KS members shared, on this track
@@ -5443,16 +5445,13 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     return r;
   }
 
-  // ---- 1a) BEST: the absolute best car model on this track among the allowed classes. First source that is enough: races, Torn record, model.
+  // ---- 1a) BEST: the absolute best car model on this track among the allowed classes. First source that is enough: Torn record, model.
+  // 0.7.9: the races of all KS members (track_models, top 10 % lap) are NOT a source any more. Every car model is driven by other drivers with other builds (the Edomondo NSX by
+  // everyone, also by cars that are not built up; the Echo R8 almost only by serious racers), so the top 10 % lap compares WHO drives, not the car (Two Islands 2026-12-30).
   // 0.7.1: car models that cannot be bought (tournament prizes; source: the guide) are skipped: BEST is the best car you can BUY. The faster prize car gets a line of its own.
   function pickBest(skip) {
   let best = null;
-  const raceList = Array.from(p10Of.values()).filter(function (g) { return !skip[g.car_item_id]; }).sort(function (a, b) { return (a.p10 - b.p10) || (a.median - b.median) || (a.car_item_id - b.car_item_id); });
-  if (raceList.length) {
-    const g = raceList[0];
-    best = { source: 'races', carItemId: g.car_item_id, name: g.car_item_name, cls: g.car_class, p10: g.p10, n: g.n, drivers: g.drivers };
-  }
-  if (best === null && data.records && isPlainObject(data.records.classes)) {
+  if (data.records && isPlainObject(data.records.classes)) {
     let rb = null;
     // 0.7.7: only the records of the class of the RACE (the highest allowed class). Lower classes never give BEST: where every record of the race class is a prize car
     // that cannot be bought (Speedway, Convict, Uptown: five Stormatti Casteon), the next record down is a class B car that is not even allowed to be called the best here.
@@ -5478,7 +5477,6 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     if (mbest) best = { source: 'model', carItemId: mbest.c.car_item_id, name: mbest.c.car_item_name, cls: mbest.c.class };
   }
   if (best) {
-    if (best.p10 === undefined) { const g = p10Of.get(best.carItemId); best.p10 = g ? g.p10 : null; }
     const mb = modelBest(best.carItemId);
     best.lap = mb ? mb.lap : null;
     best.codeNote = null;
@@ -5500,10 +5498,9 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   let best = anyBest;
   if (anyBest && UNBUYABLE_CAR_ITEM_IDS[anyBest.carItemId]) {
     best = pickBest(UNBUYABLE_CAR_ITEM_IDS);
-    // how much faster the prize car is: from the same source for both (p10 of both models, else the model), else just "faster"
+    // how much faster the prize car is: the model lap of both (0.7.9: never the top 10 % lap of the races), else just "faster"
     let pct = null;
-    if (best && anyBest.p10 !== null && best.p10 !== null) pct = (best.p10 / anyBest.p10 - 1) * 100;
-    else if (best && anyBest.lap !== null && best.lap !== null) pct = (best.lap / anyBest.lap - 1) * 100;
+    if (best && anyBest.lap !== null && best.lap !== null) pct = (best.lap / anyBest.lap - 1) * 100;
     out.faster = { name: anyBest.name, pct: pct };
   }
   out.best = best;
@@ -5557,16 +5554,18 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   if (yours && surfaceFirst && yours.surf === 2) { out.allWrong = true; yours = null; }       // every car in the class has the other surface
   if (yours) out.yours = { id: yours.id, name: yours.name, carItemId: yours.carItemId, code: yours.code, surf: yours.surf, lap: yours.lap, p10: yours.p10, own: yours.own, car: yours.car };
 
-  // ---- 1c) the gap between YOURS and BEST, in %, both from the same source: races (p10 of both models) or the model
+  // ---- 1c) the gap between YOURS and BEST, in %, both from the same source: YOUR OWN races or the model.
+  // 0.7.9: never the top 10 % lap of the races of all KS members (other drivers and builds in each car model). Two car models: when BOTH cars are yours and both have own races
+  // (the medians of the current build, the same laps) the gap is worked out from those ('your races'); otherwise from the model lap of both ('model'). The same car model: the model.
   function gapBetween(y, ref) {
     if (y.carItemId === ref.carItemId && y.code === ref.code) return { pct: 0, source: null };
-    if (y.carItemId !== ref.carItemId && y.p10 !== null && ref.p10 !== null) return { pct: (y.p10 - ref.p10) / ref.p10 * 100, source: 'races' };
+    if (y.carItemId !== ref.carItemId && y.own && ref.own) return { pct: (y.own.median - ref.own.median) / ref.own.median * 100, source: 'your races' };
     if (y.lap !== null && ref.lap !== null) return { pct: (y.lap - ref.lap) / ref.lap * 100, source: 'model' };
     return null;
   }
   const sameModel = !!(best && yours && yours.carItemId === best.carItemId);
   if (best && yours) {
-    let gap = gapBetween(yours, { carItemId: best.carItemId, code: best.code, p10: best.p10, lap: best.lap });
+    let gap = gapBetween(yours, { carItemId: best.carItemId, code: best.code, own: null, lap: best.lap });      // BEST is a car model, not a car of yours: no own races
     if (sameModel && best.codeFrom === 'surface' && yours.surf === 0) gap = { pct: 0, source: null };   // all that is known is the surface, and it is right
     out.gap = gap;
     out.have = gap !== null && gap.pct <= 0;
@@ -5624,11 +5623,11 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
 
   // ---- why this is the answer, in words
   if (!best) out.why = 'No best car for ' + title + ' could be found: ' + (reasons.track_models || 'too few KS races') + ' and the model has no estimate here.';
-  else if (best.source === 'races') out.why = 'Races of KS members: fastest car on ' + title + ' in ' + best.n + ' races by ' + best.drivers + ' drivers.';
-  else out.why = (reasons.track_models || ('Too few KS races on ' + title)) + ' — based on the ' + (best.source === 'track record' ? 'Torn track record' : 'model') + '.';
+  else if (best.source === 'track record') out.why = 'Torn track record: fastest ' + best.name + ' in class ' + raceClass + ' on ' + title + '.';
+  else out.why = title + ' has no track record for class ' + raceClass + ' — based on the model.';
 
   // ---- the badges on your cars in Torn's list
-  const yref = yours ? { carItemId: yours.carItemId, code: yours.code, p10: yours.p10, lap: yours.lap } : null;
+  const yref = yours ? { carItemId: yours.carItemId, code: yours.code, own: yours.own, lap: yours.lap } : null;
   for (const r of rows) {
     const key = String(r.id);
     // 0.7.2: the green mark says "BEST ..." only when this car really is the best here: without the tick the same car model as BEST with the tick of the answer (the same surface, under 0.5 %),
@@ -5644,8 +5643,10 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     else if (out.sameModelCar && r.id === out.sameModelCar.id) { out.badges[key] = dc + 'best car model · build it up in Parts'; out.badgeKinds[key] = 'plain'; }      // 0.7.6: the best car model, not built up for this track yet
     else {
       // 0.7.6: compared the way YOURS was chosen: by the model lap when both cars have one (a gap between two car models taken from the races could say "same speed" for a faster car)
+      // 0.7.9: two car models and both cars are yours with own races: those decide (gapBetween, 'your races'), the way YOURS itself is chosen (better)
       let gp = null;
-      if (yours && r.lap !== null && yours.lap !== null) gp = { pct: (r.lap - yours.lap) / yours.lap * 100, source: 'model' };
+      if (yours && r.carItemId !== yours.carItemId && r.own && yours.own) gp = gapBetween(r, yref);
+      else if (yours && r.lap !== null && yours.lap !== null) gp = { pct: (r.lap - yours.lap) / yours.lap * 100, source: 'model' };
       else if (yref) gp = gapBetween(r, yref);
       const phrase = gp === null ? 'no estimate' : decideSlower(gp.pct, isChase);
       out.badges[key] = dc + phrase;
