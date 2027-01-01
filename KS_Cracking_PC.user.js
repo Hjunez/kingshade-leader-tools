@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Cracking
 // @namespace    https://kingshadeprotocol.com/ks
-// @version      0.3.0
+// @version      0.3.1
 // @description  Cracking advice for every job at every level: guess one character in one slot, or press BRUTE FORCE, whichever costs less nerve, and which job pays most per nerve. Advice only. Reads the page you opened; sends nothing anywhere.
 // @author       Kingshade
 // @match        https://www.torn.com/page.php?sid=crimes*
@@ -15,7 +15,7 @@
 // ==/UserScript==
 
 /*
- * KS Cracking 0.3.0 (PC / Tampermonkey, and Torn PDA)
+ * KS Cracking 0.3.1 (PC / Tampermonkey, and Torn PDA)
  *
  * What it does
  *  - On https://www.torn.com/page.php?sid=crimes#/cracking it tells you, for every job in the list, whether to guess a character
@@ -63,13 +63,18 @@
  *    for a brute forcing strength) is written for this script. No code was copied.
  *
  * NOT SEEN IN REAL TORN (read this before you trust it)
- *  - Encrypted jobs, brute forcing strength above 1 and the target types from Hacker and up have not been seen in real Torn. The texts
- *    that are read for encryption (", 1 encryption" in the slot, "6 total encryption" at the end of the summary, the class
- *    hasEncryption) are taken from other scripts. If Torn writes something else the row says CHECKING and shows Torn's own text.
+ *  - Seen on 2027-01-01: an untouched Hacker job (5 slots, 1 layer each); its summary ends "all slots 1 encryption". Not seen yet: a job
+ *    with some layers broken, brute forcing strength above 1 and the target types above Hacker. "6 total encryption" at the end of the
+ *    summary is taken from another script. Every slot carries its own text, so a summary with unknown words is quoted in the footer and the
+ *    slots are used; a summary with a number that does not fit the slots says CHECKING.
  *  - It is not known whether Torn brute forces a random hidden slot. The script counts as if it does. The nerve numbers for the
  *    higher levels are estimates from simulated play, not measured in Torn.
  *
  * Changelog
+ *  - 0.3.1 FIXED: encrypted jobs said CHECKING, because Torn writes "all slots 1 encryption" at the end of the summary (seen in real Torn
+ *    2027-01-01). The nerve on the button is read on every row with hidden slots, also when the button shows an icon instead of the words
+ *    "Brute force" (the phone), so the rank stays when the page is opened without nerve.
+ *    KNOWN ISSUES: as 0.3.0, see NOT SEEN IN REAL TORN. VERIFICATION: jsdom and Chrome with Torn's real summary text; not yet in real Torn.
  *  - 0.3.0 ADDED: every target type, 0-9 encryption layers per slot, any brute forcing strength, password kinds A, B and C (see above).
  *    Ranking at every strength. CHECKING with Torn's own text when an encrypted row cannot be read.
  *    FIXED: the rank numbers vanished in Torn PDA when all buttons were grey; the nerve is now also read from the button's own nerve
@@ -163,7 +168,7 @@ const START_SRC = {
   // ---------------------------------------------------------------------------------------------------------------
   // Constants
   // ---------------------------------------------------------------------------------------------------------------
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.1';
   const NARROW_PX = 700;            // a panel narrower than this gets the block layout (phones, tablets)
   const INSTANCE_KEY = '__kscrkInstance';
   const SCHEMA = 2;                       // saved wrong guesses: 2 = a count per wrong guess ([slot, code, times]); 1 (0.1.0) = [slot, code]
@@ -234,25 +239,26 @@ const START_SRC = {
   }
 
   // "3 guesses, 6 slots, . . o d . s, no encryption" / "3 guesses, 7 slots, no chars found, no encryption" / "no guesses, ...".
-  // The last part is "no encryption" or "K encryption" / "K total encryption" (K layers on the whole row).
+  // The last part is "no encryption", "all slots K encryption" (K layers on every slot; seen in real Torn) or "K encryption" / "K total
+  // encryption" (K layers on the whole row).
   function parseSummary(label) {
     if (typeof label !== 'string') return { ok: false, kind: 'checking', reason: 'summary not read' };
     const parts = label.replace(/\s+/g, ' ').trim().split(', ');
     if (parts.length < 4) return { ok: false, kind: 'checking', reason: 'summary not understood' };
-    const tail = parts[parts.length - 1];
-    let layers = 0;
-    if (tail !== 'no encryption') {
-      const em = /^(\d+)(?: total)? encryption/.exec(tail);
-      if (!em) return { ok: false, kind: 'checking', reason: 'summary ends "' + quote(tail) + '"' };
-      layers = +em[1];
-    }
+    // layers = the sum for the whole row; each = the layers on every hidden slot; both null = words this script does not know
+    const tail = parts.slice(3).join(', ');
+    let layers = null, each = null, em;
+    if (tail === 'no encryption') layers = 0;
+    else if ((em = /^(\d+)(?: total)? encryption/.exec(tail))) layers = +em[1];
+    else if ((em = /^all slots (\d+) encryption/.exec(tail))) each = +em[1];
+    else if (!/encryption/i.test(tail)) return { ok: false, kind: 'checking', reason: 'summary ends "' + quote(tail) + '"' };
     const gm = /^(?:(\d+) guess(?:es)?|no guesses)$/i.exec(parts[0]);
     if (!gm) return { ok: false, kind: 'checking', reason: 'guess count not understood' };
     const g = gm[1] === undefined ? 0 : +gm[1];
     const sm = /^(\d+) slots?$/.exec(parts[1]);
     if (!sm) return { ok: false, kind: 'checking', reason: 'slot count not understood' };
     const n = +sm[1];
-    const mid = parts.slice(2, -1).join(', ');
+    const mid = parts[2];
     let pattern;
     if (mid === 'no chars found') pattern = new Array(n).fill(-1);
     else {
@@ -266,17 +272,18 @@ const START_SRC = {
         pattern.push(c);
       }
     }
-    return { ok: true, g, n, pattern, layers, tail };
+    return { ok: true, g, n, pattern, layers, each, tail };
   }
 
   function failRow(m, status, reason) { m.status = status; m.reason = reason; return m; }
 
   // The nerve of one BRUTE FORCE press: the button's own aria-label ("Brute force, 7 nerve"), else the number in the button's nerve element
   // (only when the button text says "Brute force"). null = not readable.
-  function readBfNerve(button) {
+  // hidden = the row still has hidden slots: then the button is the BRUTE FORCE button, whatever it shows (an icon on the phone).
+  function readBfNerve(button, hidden) {
     const a = parseBfNerve(button.label);
     if (a !== null) return a;
-    if (/brute force/i.test(button.text || '') && /^\d+$/.test(cleanText(button.nerveText))) {
+    if ((hidden || /brute force/i.test(button.text || '')) && /^\d+$/.test(cleanText(button.nerveText))) {
       const n = +cleanText(button.nerveText);
       if (n > 0) return n;
     }
@@ -291,7 +298,7 @@ const START_SRC = {
     const m = { status: 'checking', reason: '', key: null, type: null, kind: null, service: '', L: 0, known: [], layers: [], layerSum: 0, g: 0, bfNerve: null, bfLabel: '', buttonActive: false, buttonInactive: false };
     if (parts.button) {
       m.bfLabel = cleanText(parts.button.label);
-      m.bfNerve = readBfNerve(parts.button);
+      m.bfNerve = readBfNerve(parts.button, false);
       m.buttonActive = !parts.button.disabled;
       m.buttonInactive = !!parts.button.disabled;
     }
@@ -349,10 +356,13 @@ const START_SRC = {
     if (!sum.ok) return failRow(m, sum.kind, sum.reason);
     if (sum.n !== n) return failRow(m, 'checking', 'slots and summary differ');
     for (let i = 0; i < n; i++) if (sum.pattern[i] !== known[i]) return failRow(m, 'checking', 'slots and summary differ');
-    if (sum.layers !== layerSum) return failRow(m, 'checking', 'summary ends "' + quote(sum.tail) + '", slots add up to ' + layerSum);
+    const fits = sum.layers !== null ? sum.layers === layerSum : sum.each !== null ? layers.every((k, i) => known[i] >= 0 || k === sum.each) : layerSum > 0;
+    if (!fits) return failRow(m, 'checking', 'summary ends "' + quote(sum.tail) + '"' + (sum.layers === null && sum.each === null ? '' : ', slots add up to ' + layerSum));
     if (sum.g > MAX_WRONG) return failRow(m, 'checking', 'guess count not understood');
     m.g = sum.g;
     m.status = known.every((c) => c >= 0) ? 'ready' : 'ok';
+    if (sum.layers === null && sum.each === null) m.tailNote = sum.tail;
+    if (m.status === 'ok' && m.bfNerve === null && parts.button) m.bfNerve = readBfNerve(parts.button, true);
     return m;
   }
 
@@ -1129,6 +1139,8 @@ const START_SRC = {
     lines.sort((a, b) => (a.rank === null) - (b.rank === null) || (a.rank || 0) - (b.rank || 0) || a.idx - b.idx);
     const notes = ['Advice only. You type and click. Nothing is sent anywhere.', 'Ranked by average pay per expected nerve, if no attempt fails.'];
     if (entries.some((e) => e.model.layerSum > 0)) notes.push('• = encrypted slot, it cannot be guessed yet.');
+    const odd = entries.find((e) => e.model.tailNote);
+    if (odd) notes.push('Layers counted slot by slot, the summary ends "' + quote(odd.model.tailNote) + '"');
     if (!st.read) notes.push('Ranking: strength not read, 1 assumed');
     else if (Math.abs(st.s - 1) > 1e-9) notes.push('Counted with brute forcing strength ' + st.s.toFixed(2) + '.');
     if (unread !== null) notes.push('Ranking: nerve cost not read, button says "' + quote(unread) + '"');
