@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Cracking
 // @namespace    https://kingshadeprotocol.com/ks
-// @version      0.2.2
+// @version      0.2.3
 // @description  Cracking advice for every job: guess one character in one slot, or press BRUTE FORCE, whichever costs less nerve, and which job pays most per nerve. Advice only. Reads the page you opened; sends nothing anywhere.
 // @author       Kingshade
 // @match        https://www.torn.com/page.php?sid=crimes*
@@ -15,7 +15,7 @@
 // ==/UserScript==
 
 /*
- * KS Cracking 0.2.2 (PC / Tampermonkey, and Torn PDA)
+ * KS Cracking 0.2.3 (PC / Tampermonkey, and Torn PDA)
  *
  * What it does
  *  - On https://www.torn.com/page.php?sid=crimes#/cracking it tells you, for every job in the list, whether to guess a character
@@ -55,9 +55,11 @@
  *  - The method (cost of one brute force against every possible guess) is written for this script. No code was copied.
  *
  * Changelog
+ *  - 0.2.3 FIXED: on a phone the frame with the character to guess was missing in Torn's own row, because it was only drawn when
+ *    the text label had room too. Nothing else changed.
  *  - 0.2.2 FIXED: on a narrow screen (Torn PDA) the panel was squeezed to one letter per line. Below 700 px each job now has its own
  *    short block: name, then pattern and advice, then nerve, pay and words. The wide panel on PC is unchanged.
- *    KNOWN ISSUES: the marks on Torn's own job rows are not yet seen on a phone.
+ *    VERIFICATION: panel, ranking and rank numbers verified in real Torn PDA 2027-01-01.
  *  - 0.2.1 CHANGED: first public version, with an update address (@downloadURL and @updateURL).
  *    FIXED: a job that was just cracked says DONE instead of READY TO CRACK; a wrong character is no longer listed once its slot is found.
  *  - 0.2.0
@@ -109,7 +111,7 @@ const F_SRC = {
   // ---------------------------------------------------------------------------------------------------------------
   // Constants
   // ---------------------------------------------------------------------------------------------------------------
-  const VERSION = '0.2.2';
+  const VERSION = '0.2.3';
   const NARROW_PX = 700;            // a panel narrower than this gets the block layout (phones, tablets)
   const INSTANCE_KEY = '__kscrkInstance';
   const SCHEMA = 2;                       // saved wrong guesses: 2 = a count per wrong guess ([slot, code, times]); 1 (0.1.0) = [slot, code]
@@ -882,6 +884,20 @@ const F_SRC = {
   function paintAdvice(entry, wrapper, wr, slots, keep) {
     const text = labelText(entry.model, entry.adv);
     if (!text) return;
+    // the frame first: it needs no free space beside the job text (on a phone the slots are below the text and no label fits)
+    if (entry.adv.kind === 'guess') {
+      const target = slots[entry.adv.slot];
+      const sr = target && target.getBoundingClientRect();
+      if (sr && sr.width > 0 && sr.height > 0 && entry.model.known[entry.adv.slot] === -1) {
+        const frame = ensureOverlay(wrapper, 'frame');
+        frame.textContent = charOf(entry.adv.code);
+        frame.style.width = sr.width + 'px';
+        frame.style.height = sr.height + 'px';
+        frame.style.lineHeight = Math.max(0, sr.height - 2) + 'px';
+        moveTo(frame, sr.left, sr.top);
+        keep.add('frame');
+      }
+    }
     const fr = slots[0].getBoundingClientRect();
     const t1 = textRight(byCls(wrapper, 'type', 'span')[0]);
     const t2 = textRight(byCls(wrapper, 'service', 'span')[0]);
@@ -901,19 +917,6 @@ const F_SRC = {
     const secRight = secBox && secBox.width > 0 ? Math.min(secBox.right, fr.left) : fr.left;
     const left = tr + 4, right = secRight - CROSS_PX - 2;
     if (lr.width > 0 && lr.width <= right - left) { moveTo(label, left, wr.top + (wr.height - lr.height) / 2); keep.add('label'); }
-    if (entry.adv.kind === 'guess') {
-      const target = slots[entry.adv.slot];
-      const sr = target && target.getBoundingClientRect();
-      if (sr && sr.width > 0 && sr.height > 0 && entry.model.known[entry.adv.slot] === -1) {
-        const frame = ensureOverlay(wrapper, 'frame');
-        frame.textContent = charOf(entry.adv.code);
-        frame.style.width = sr.width + 'px';
-        frame.style.height = sr.height + 'px';
-        frame.style.lineHeight = Math.max(0, sr.height - 2) + 'px';
-        moveTo(frame, sr.left, sr.top);
-        keep.add('frame');
-      }
-    }
   }
 
   // The rank number in the upper left corner of the target icon (light for number 1, grey for the others).
