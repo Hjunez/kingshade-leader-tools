@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Cracking
 // @namespace    https://kingshadeprotocol.com/ks
-// @version      0.2.1
+// @version      0.2.2
 // @description  Cracking advice for every job: guess one character in one slot, or press BRUTE FORCE, whichever costs less nerve, and which job pays most per nerve. Advice only. Reads the page you opened; sends nothing anywhere.
 // @author       Kingshade
 // @match        https://www.torn.com/page.php?sid=crimes*
@@ -15,7 +15,7 @@
 // ==/UserScript==
 
 /*
- * KS Cracking 0.2.1 (PC / Tampermonkey)
+ * KS Cracking 0.2.2 (PC / Tampermonkey, and Torn PDA)
  *
  * What it does
  *  - On https://www.torn.com/page.php?sid=crimes#/cracking it tells you, for every job in the list, whether to guess a character
@@ -32,7 +32,7 @@
  *
  * Network (disclosure)
  *  - None. No request of any kind, no API key, no upload, no account. The word list and the cost table are built into this file.
- *    Tampermonkey itself checks this file's address on GitHub for a new version (@updateURL).
+ *    Your script manager (Tampermonkey or Torn PDA) itself checks this file's address on GitHub for a new version (@updateURL).
  *
  * What it reads
  *  - Only the Cracking list you opened yourself: target type, service, the slots (found characters and hidden ones), the
@@ -55,6 +55,9 @@
  *  - The method (cost of one brute force against every possible guess) is written for this script. No code was copied.
  *
  * Changelog
+ *  - 0.2.2 FIXED: on a narrow screen (Torn PDA) the panel was squeezed to one letter per line. Below 700 px each job now has its own
+ *    short block: name, then pattern and advice, then nerve, pay and words. The wide panel on PC is unchanged.
+ *    KNOWN ISSUES: the marks on Torn's own job rows are not yet seen on a phone.
  *  - 0.2.1 CHANGED: first public version, with an update address (@downloadURL and @updateURL).
  *    FIXED: a job that was just cracked says DONE instead of READY TO CRACK; a wrong character is no longer listed once its slot is found.
  *  - 0.2.0
@@ -106,7 +109,8 @@ const F_SRC = {
   // ---------------------------------------------------------------------------------------------------------------
   // Constants
   // ---------------------------------------------------------------------------------------------------------------
-  const VERSION = '0.2.1';
+  const VERSION = '0.2.2';
+  const NARROW_PX = 700;            // a panel narrower than this gets the block layout (phones, tablets)
   const INSTANCE_KEY = '__kscrkInstance';
   const SCHEMA = 2;                       // saved wrong guesses: 2 = a count per wrong guess ([slot, code, times]); 1 (0.1.0) = [slot, code]
   const NS = 'kscrk';
@@ -731,6 +735,10 @@ const F_SRC = {
     '.kscrk-c-adv{flex:0 0 142px;font:bold 12px Arial,sans-serif}',
     '.kscrk-c-nerve{flex:0 0 126px;white-space:nowrap;color:#dddddd}',
     '.kscrk-c-words{flex:1 1 0;min-width:92px;color:#bbbbbb}',
+    '.kscrk-narrow .kscrk-cells{display:grid;grid-template-columns:22px auto minmax(0,1fr);gap:3px 10px;padding:7px 8px 7px 6px}',
+    '.kscrk-narrow .kscrk-c-target{grid-column:2 / 4;font-weight:bold;min-width:0}',
+    '.kscrk-narrow .kscrk-c-pat,.kscrk-narrow .kscrk-c-nerve{grid-column:2}',
+    '.kscrk-narrow .kscrk-c-adv,.kscrk-narrow .kscrk-c-words{grid-column:3;min-width:0}',
     '.kscrk-guess{color:#74c0fc}.kscrk-brute{color:#ffc83d}.kscrk-ready{color:#ffffff}.kscrk-wait{color:#cccccc}',
     '.kscrk-note{padding:6px 10px;color:#bbbbbb;font:12px Arial,sans-serif;border-top:1px solid #444444}',
     '.kscrk-btn{margin:0;padding:3px 10px;background:linear-gradient(#555555,#3c3c3c);border:1px solid #222222;border-radius:3px;color:#ffffff;font:bold 12px Arial,sans-serif;cursor:pointer}',
@@ -786,6 +794,8 @@ const F_SRC = {
   }
 
   function paintPanel(entries, rig) {
+    const width = panel.root.getBoundingClientRect().width;
+    panel.root.classList.toggle('kscrk-narrow', width > 0 && width < NARROW_PX);
     const lines = entries.map((e, idx) => {
       const m = e.model;
       const ok = m.status === 'ok' || m.status === 'ready';
@@ -811,7 +821,7 @@ const F_SRC = {
     if (!lines.length) panel.rows.appendChild(el('div', { class: 'kscrk-row' }, [el('span', { class: 'kscrk-wait', text: noJobsLeft() ? 'No jobs left today.' : 'No jobs read yet.' })]));
     for (const l of lines) {
       const cell = (cls, text) => el('span', { class: cls, text, title: text });
-      panel.rows.appendChild(el('div', { class: 'kscrk-row' + (l.rank === 1 ? ' kscrk-top' : ''), 'data-kscrk-idx': String(l.idx) }, [
+      panel.rows.appendChild(el('div', { class: 'kscrk-row kscrk-cells' + (l.rank === 1 ? ' kscrk-top' : ''), 'data-kscrk-idx': String(l.idx) }, [
         cell('kscrk-c-rank', l.rank === null ? '-' : '#' + l.rank),
         cell('kscrk-c-target', l.target),
         cell('kscrk-c-pat', l.pattern),
