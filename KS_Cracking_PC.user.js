@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         KS Cracking
 // @namespace    https://kingshadeprotocol.com/ks
-// @version      0.2.3
-// @description  Cracking advice for every job: guess one character in one slot, or press BRUTE FORCE, whichever costs less nerve, and which job pays most per nerve. Advice only. Reads the page you opened; sends nothing anywhere.
+// @version      0.3.0
+// @description  Cracking advice for every job at every level: guess one character in one slot, or press BRUTE FORCE, whichever costs less nerve, and which job pays most per nerve. Advice only. Reads the page you opened; sends nothing anywhere.
 // @author       Kingshade
 // @match        https://www.torn.com/page.php?sid=crimes*
 // @run-at       document-idle
@@ -15,46 +15,69 @@
 // ==/UserScript==
 
 /*
- * KS Cracking 0.2.3 (PC / Tampermonkey, and Torn PDA)
+ * KS Cracking 0.3.0 (PC / Tampermonkey, and Torn PDA)
  *
  * What it does
  *  - On https://www.torn.com/page.php?sid=crimes#/cracking it tells you, for every job in the list, whether to guess a character
  *    (which character, in which slot, and the chance it is right) or to press BRUTE FORCE, so that the expected nerve per job
- *    is as low as possible. It also shows how many listed words still fit, and the first three when 20 or fewer are left.
- *  - 0.2.0 ranks the jobs: the expected nerve still to spend (expected brute forces x the nerve of one brute force + 5 for the crack, if no
- *    attempt fails) and the average pay of the target type (torn.ing: Informant and Juror $30k-50k, Friend and Neighbor $10k-25k, the rest
- *    $10k-30k) give the pay per nerve. The panel is sorted by it and a small number sits on the icon of each job. Only with a brute forcing
- *    strength of 1.0000 (the plain computer); with another strength it says "Ranking: rig not supported yet".
+ *    is as low as possible. It ranks the jobs: the expected nerve still to spend (brute force presses x the nerve of one press + 5 for
+ *    the crack, if no attempt fails) and the average pay of the target type (torn.ing) give the pay per nerve. The panel is sorted by it
+ *    and a small number sits on the icon of each job.
+ *  - 0.3.0 covers every target type and every level: jobs with 0-9 encryption layers per slot, any brute forcing strength from 1
+ *    to 50, and three kinds of password. A slot that still has a layer cannot be guessed and is shown as a dot.
+ *      A  a word of the public list (Colleague, the Ex-*, Friend, Informant, Juror, Neighbor, Online Adversary, Romantic Interest,
+ *         Hacker, Police Officer): the advice of 0.2.x, but a slot with a layer left is never guessed.
+ *      B  one or two list words with 0-3 random characters before and after (Judge, Doctor, Government Official, Politician, Pornography
+ *         Network, Campus Network, Health Service, Games Developer, Rival Corporation, Police Department, Crime/Criminal Syndicate):
+ *         a measured model of that build; it guesses the likeliest character of the open slots when the chance is high enough.
+ *      C  random characters (Government, Internet Service Provider, Armed Forces, Intelligence Agency): always BRUTE FORCE.
+ *         The script builds no model of these passwords. A target type it does not know is treated like C, without pay, so it has no rank.
  *  - Advice only. You type and you click. The script never types, never clicks, never submits and never changes a Torn element.
- *  - Scope (unchanged since 0.1.0): the target types Colleague, Ex-Boyfriend, Ex-Girlfriend, Ex-Husband, Ex-Wife, Friend, Informant, Juror,
- *    Neighbor/Neighbour, Online Adversary and Romantic Interest, without encryption. Any other row says NOT SUPPORTED YET.
- *    A row it cannot read with certainty says CHECKING and the reason. It never guesses.
  *
  * Network (disclosure)
- *  - None. No request of any kind, no API key, no upload, no account. The word list and the cost table are built into this file.
+ *  - None. No request of any kind, no API key, no upload, no account. The word list and the tables are built into this file.
  *    Your script manager (Tampermonkey or Torn PDA) itself checks this file's address on GitHub for a new version (@updateURL).
  *
  * What it reads
- *  - Only the Cracking list you opened yourself: target type, service, the slots (found characters and hidden ones), the
- *    guess count and the page's own summary text of each row, the text of the row's button ("Brute force, 7 nerve") and whether it is
- *    inactive, and the rig's "Brute forcing strength" line. It also listens passively to the "input" event of Torn's own slot
- *    fields to learn which character you typed in which slot (it never changes the field or the event). A guess counts as wrong when
- *    Torn marks the slot as wrong, or the number of guesses left drops while the slot is still hidden, within 10 seconds.
+ *  - Only the Cracking list you opened yourself: target type, service, the slots (found characters, hidden ones and the encryption text
+ *    of a slot), the guess count and the page's own summary text of each row (it ends with the number of encryption layers), the text of
+ *    the row's button ("Brute force, 7 nerve") and whether it is inactive, and the rig's "Brute forcing strength" line. It also listens
+ *    passively to the "input" event of Torn's own slot fields to learn which character you typed in which slot (it never changes the
+ *    field or the event). A guess counts as wrong when Torn marks the slot as wrong, or the number of guesses left drops while the slot
+ *    is still hidden, within 10 seconds.
+ *  - A row it cannot read with certainty says CHECKING and quotes Torn's own text (at most 60 characters). It never guesses.
  *  - It pauses (hides its own interface and does nothing) while a captcha is on the page and never touches the captcha.
  *
  * What it saves (browser userscript storage, namespace "kscrk")
  *  - kscrk.wrong: your own wrong guesses per job type + service + number of slots (character, slot, how many times that same wrong
- *    character was typed, characters found at that time), with schema version, time and source (now schema 2). At most 60 entries, kept 14 days,
+ *    character was typed, characters found at that time), with schema version, time and source (schema 2). At most 60 entries, kept 14 days,
  *    thrown away when they no longer match the row. Entries saved by 0.1.0 (schema 1) are read in and written back once in schema 2.
  *  - kscrk.ui: whether the panel is hidden. Nothing is shared with anyone and nothing leaves your browser.
  *
  * Sources of the built-in data
  *  - Word list: the public Xato list from SecLists (MIT), https://github.com/danielmiessler/SecLists
- *  - Which listed words Torn actually uses: the open database of cRaCked by MoDuL (words and target types only, no players),
- *    https://greasyfork.org/en/scripts/589397-cracked
- *  - The method (cost of one brute force against every possible guess) is written for this script. No code was copied.
+ *  - Which listed words Torn actually uses, and the share of each password build (type B): the open database of cRaCked by MoDuL (words
+ *    and target types only, no players), https://greasyfork.org/en/scripts/589397-cracked
+ *  - Pay per target type: https://www.torn.ing/guides/cracking-complete-guide
+ *  - The method (cost of one brute force against every possible guess; the model of list words with padding; the number of presses
+ *    for a brute forcing strength) is written for this script. No code was copied.
+ *
+ * NOT SEEN IN REAL TORN (read this before you trust it)
+ *  - Encrypted jobs, brute forcing strength above 1 and the target types from Hacker and up have not been seen in real Torn. The texts
+ *    that are read for encryption (", 1 encryption" in the slot, "6 total encryption" at the end of the summary, the class
+ *    hasEncryption) are taken from other scripts. If Torn writes something else the row says CHECKING and shows Torn's own text.
+ *  - It is not known whether Torn brute forces a random hidden slot. The script counts as if it does. The nerve numbers for the
+ *    higher levels are estimates from simulated play, not measured in Torn.
  *
  * Changelog
+ *  - 0.3.0 ADDED: every target type, 0-9 encryption layers per slot, any brute forcing strength, password kinds A, B and C (see above).
+ *    Ranking at every strength. CHECKING with Torn's own text when an encrypted row cannot be read.
+ *    FIXED: the rank numbers vanished in Torn PDA when all buttons were grey; the nerve is now also read from the button's own nerve
+ *    element and from the last value read. A job that was just cracked said READY TO CRACK when the nerve had run out; it now says
+ *    ALL FOUND, button inactive. The character in the blue frame is sized to the width of the slot (it was too big in narrow slots).
+ *    CHANGED: the ranking is no longer switched off when the strength is not 1. The footer says which strength was used.
+ *    KNOWN ISSUES: expected nerve assumes no attempt fails. Everything listed under NOT SEEN IN REAL TORN above.
+ *    VERIFICATION: jsdom and real Chrome (saved page and invented rows); played jobs for the nerve numbers. Not verified in real Torn.
  *  - 0.2.3 FIXED: on a phone the frame with the character to guess was missing in Torn's own row, because it was only drawn when
  *    the text label had room too. Nothing else changed.
  *  - 0.2.2 FIXED: on a narrow screen (Torn PDA) the panel was squeezed to one letter per line. Below 700 px each job now has its own
@@ -70,11 +93,9 @@
  *    The panel is one line per job at Torn's 784 px width; a line with long words or wrong guesses gets a second text line, nothing
  *    is cut off. The advice itself is unchanged.
  *    FIXED: typing the same wrong character twice made 0.1.0 say "1 earlier wrong guess not known" (Torn takes a guess each time).
- *    KNOWN ISSUES: ranking is switched off when the brute forcing strength is not 1.0000 (the number of brute forces then differs).
- *    Expected nerve assumes no attempt fails. A READY TO CRACK row whose button is inactive (the job was just cracked) is not ranked.
  *    VERIFICATION: tested in jsdom and in Chrome against the saved page; ranking, badges and colours verified in real Torn 2027-01-01.
- *  - 0.1.0 First build: advice per job for the unencrypted target types above. Review before the first install: starts also when Torn
- *    changes the address without a hashchange event, shorter label that fits Torn's real row, one line per job in the panel.
+ *  - 0.1.0 First build: advice per job for the unencrypted target types of list kind A. Review before the first install: starts also when
+ *    Torn changes the address without a hashchange event, shorter label that fits Torn's real row, one line per job in the panel.
  */
 
 (function () {
@@ -85,7 +106,7 @@
   // ---------------------------------------------------------------------------------------------------------------
   // <DATA>
 // Made by build\build-data.mjs from SecLists (MIT) and the open database of cRaCked (MoDuL). Do not edit by hand.
-const DATA_INFO = {"snapshot":"2026-12-30T22:52:50+00:00","xatoCut":12640,"unseenWeight":0.05,"seenWords":9857,"seenPerLength":{"4":932,"5":1025,"6":3514,"7":1983,"8":2027,"9":263,"10":113},"wordsPerLength":{"4":953,"5":1054,"6":3617,"7":2063,"8":4549,"9":278,"10":126},"train":{"N":1500,"rounds":6,"seed":21}};
+const DATA_INFO = {"snapshot":"2026-12-30T22:52:50+00:00","xatoCut":12640,"unseenWeight":0.05,"seenWords":9857,"seenPerLength":{"4":932,"5":1025,"6":3514,"7":1983,"8":2027,"9":263,"10":113},"wordsPerLength":{"4":953,"5":1054,"6":3617,"7":2063,"8":4549,"9":278,"10":126},"train":{"N":1500,"rounds":6,"seed":21},"levels":{"tableJobsPerLength":1500,"startJobsPerCell":1200,"splitSeed":77,"layerPoints":[0,1,2,3,9],"strengthPoints":[2,3,4,5,6,8,10]}};
 // Words per length in list order; a leading "-" marks a listed word nobody has reported yet (weight 0.05, reported words weigh 1).
 const DICT_SRC = {
   4: "1234 2000 1111 PASS -FUCK LOVE 6969 TEST SEXY 0000 MIKE -DICK RAZZ 1990 ASDF 1991 JOHN 1992 1212 BLUE PORN 7777 ALEX 5150 2112 1989 BEAR 4444 JACK 2222 GOLF FRED 1993 1988 FISH -TITS FIRE 1313 BEER 5555 -COCK COOL AAAA BABY STAR 1987 DAVE JAKE ROCK BILL 1986 1984 MARK 1969 PAUL 3333 FREE 1980 KING 1979 1985 4321 SHIT -CUNT 1994 -FORD 9999 1977 POOP -SLUT MATT 6666 8888 WOLF 1981 MINE XXXX 1974 1975 1966 ERIC 1982 HARD 1978 GOOD 1976 TIME 1968 1973 2323 1983 1972 ANNA GIRL DUDE ADAM 1970 ABCD 1967 PIMP JEFF 2001 DUKE 1971 LISA 1964 1010 TONY RYAN 1963 1995 ROSE NICK 1965 2121 BASS NONE BABE WEED HELP MOON -SUCK HEAD TEEN LONG OLGA HOME 1961 OPEN 4128 JOEY ANDY 2002 1999 KIKI FROG BIRD ANAL DOGS BUTT 2525 1960 DIMA BALL 2468 1701 GOLD CATS RICK 1996 PINK CODY BOSS PING BUCK 0007 MARY COCO 1122 HELL 2020 JAZZ LADY BANG TINA QWER 2424 LUKE DUCK DARK 1962 KISS JEEP JUAN LUCY BOND GREG BOBO DOGG 1221 POLO JOSH STUD QQQQ POOH DEAD 1959 BUSH ZXCV PICS LICK BOAT MAMA KYLE LIFE PETE SARA BULL BELL JOJO DAWG 1957 IVAN BART ZZZZ IGOR GANG BONE SNOW TOTO 1225 SONY BLOW SAUN 1414 HAWK DDDD SMUT CASH 1955 PLAY NINA KONG TREE RUSH 1066 ALAN FEET COKE MOJO GARY FAST 1001 GOGO DOWN DONG SEXX KUME 1958 1919 JOSE HOPE TEMP FART BOOB 1998 1956 TOBY SURF OLEG GOKU DANA TANG SEAN JEDI EASY LION BBBB 1954 1000 THOR TARA RICH DING DALE WORK WOOD LOLO FANG JAVA DREW 9876 1230 SONG CITY 2003 -USMC TOOL DANG CARL 0420 JEAN EMMA BACK 1024 OVER HANK HANG BRAD BOYS WEST MARC KILL KIDS JJJJ SIMS JADE HAHA DEAN CHAD BING 1357 RAIN PHIL -NIKE MING ALFA USER JESS GGGG ERIK DADA BIKE 4121 MAXX LING KORN DAWN 0123 TUAN 1012 SSSS SHOU MMMM LOCO DOUG 2004 1515 1007 ZEUS SHUN LUIS DIAN ABBY 4545 WHAT WANG KANG 1953 ZERO SHAI LORD -CHOU BEAN TEAM PAPA MORE MIAN GONG FENG CHUN 3232 WILL QUAN PONY JANE 2345 1005 0987 ZHEI MIMI HONG CHAO YOYO QING POOL NUTS NICE LOLA LENG LANG JILL DIAO CONG CHIP BUZZ 1997 1717 1213 XIAO WILD PENG NENG MIAO FIVE XUAN TENG SITE RUAN LORI KOOL ARMY 2010 1369 ZHOU SANG PIAO NONG LUAN LOOK 2005 1492 1020 1017 ZHUN YING YANG QIAO HUAI DINO DENG CHAI YODA TOON TONG TING SENG RUBY RENG PEPE NOVA JENN GUAI FACE 5050 ZHAI TIAN NUDE LUST JING CENG SHEI NIAO MENG LYNN HILL CROW CHUO BERT ASIA 2580 TODD RONG PPPP PIAN OTTO NUAN NING GENG CHUI ANNE 2727 ZHUI WENG SOLO SHUO MEAT DUAN BANK 1123 ZANG SUAN SOME LOST HIGH HHHH 5656 1945 XING SHAO PANG LIAO KUAI JIAO GAME EVAN CHAN CCCC CANG BETH 1223 1022 ZONG TANK SLIM HACK 2469 1011 ZHUO REDS PARK MOMO MACK JUMP HERE CARD BOOM 1818 1224 1211 ZHAO TIAO RACE METS HOLE FOOT FFFF DOOR ZUAN SHUI RANG NANG MEME LEON LALA 7007 4417 3131 1952 ZENG YONG MILO MAIL LULU LENA JULY HENG HANS GORE DEEP CUAN BIAN BENG OOOO KENG HUNT GOAT BIAO 4242 1947 1112 MARI LIPS 3434 1023 1013 SHAN PUSS MANG DELL CLEO 1948 TECH KRIS KKKK JETS IIII ERIN 2008 1121 WWWW JUDY CLUB 1616 VISA TINY STOP MARS JUNE HEAT BETA 1949 1215 POPO NEWS LLLL DEMO DEER -CLIT BLAM BDSM 5678 1002 YUAN VERA PUNK OZZY FOOD CHEF BABA LOUD KATE GENE 1951 1235 1125 1102 1031 0101 WORD RUDY LIVE EEEE CLAY 3636 1941 1812 SPAM MILK KIRK FOXY 5454 1776 TROY SKIP 1946 1210 ROSS NANA LANE JOEL HALL 4200 3030 2009 1204 1025 1003 SHOW KOKO KHAN -AUDI 1124 YEAH HUGE EVIL BOOK 5252 1942 1231 1201 TACO PACO MICK LUCK KENT HOLA HATE GOTH COLD 2006 ZACK SPUD OTIS OREO NAVY GLOW FLIP COLE 4040 2211 1950 1214 1129 VLAD ROMA REAL PAIN NINE LOKI HUGO DEVO BEST 8989 2626 1008 0815 WERT TUNA TRIP DATA 1220 1205 1115 1114 1027 RICO PAGE CALL BOZO 5329 3006 2007 1QAZ 1227 1226 1200 1101 1004 YAYA POST JUNK HUNG DERF CARS BOMB 6996 5424 SHAG RING MONE MEGA MANN LOBO KURT HOTT GRIN BUGS 1943 1103 0911 YYYY SHEN SEXO ROAD LARA KIWI BURN 1109 1016 RRRR ROLL LUNA LUCA AUTO 4567 1018 1015 0660 VVVV RAGE GINA DRUM BODY BIIT ANAI 7894 4711 1944 1905 1245 1228 1209 1028 WIND SAND MEOW IKLO FOUR FARM DIRT BOYZ BASE 7734 2828 1207 1120 1104 0202 STAN SPOT SOUL SAMM NICO LINK EMIL EARL 1216 1208 1117 1026 TOWN SICK RIDE PUCK PONG PHAT KANE JERK HAIR FICK DOME CUBS 5000 1269 1206 1030 1029 1014 0069 XIAN THIS RITA NEON MONK DOOM CACA BEAU 1331 1222 1218 1021 TREK LEGS HAKR CHEN 5683 4YOU 1106 0001 WAVE TAZZ REDD R2D2 PYON OWEN ORAL LIAN LAND LAKE KUAN JOKE EDGE DIRK DANK CRAP COOK COLA BUDD BOWL BONG BAMA 5432 2212 ZACH UUUU POIU PACK ORGY NOEL NEIL LIZA HAND GONE GIGI DOIT BLAH -2233 -2012 -1236 -1138 -0303 TTTT TREY TATA TALK SASA QIAN OPUS NNNN MOTO MANU -LOCK GUAN FUNK DIVA BEAT 3535 3000 2929 2501 1911 1906 1126 1107 ZULU ZONE SHOT ROXY RENE MINI LINE DONE DANI CASE 7878 7474 6789 3825 2312 1202 1105 SHOE ROOT RICE MART ELMO BITE BIBI AXIO 6669 2011 1217 1108 0909 SILK POON NIAN NATE MONA MAXI LOOP KARA INFO HERO DUST CUMM CALI 2369 -1664 1233 1177 1127 1113 1009 WORM WAGE RUSS RAMS NONO NOAH LILY KICK JUJU INNA HUAN -EYES EKIM DIVE COMP BIG1 BAND 5151",
@@ -106,12 +127,43 @@ const F_SRC = {
   9: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.037,0.435,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.685,0.697,0.733,0.77,0.807,0.843,0.88,0,0.073,0.646,0.782,0.782,0.782,0.782,0.782,0.782,0.782,0.782,0.807,0.88,0.953,1.027,1.1,1.173,1.247,1.32,1.393,1.467,1.54,1.613,1.687,1.76,0,0.11,0.755,0.885,1.157,1.157,1.157,1.157,1.157,1.157,1.157,1.21,1.32,1.43,1.54,1.65,1.76,1.87,1.98,2.09,2.2,2.31,2.42,2.53,2.64,0,0.147,0.814,1.371,1.461,1.461,1.461,1.461,1.461,1.461,1.467,1.613,1.76,1.907,2.053,2.2,2.347,2.493,2.64,2.787,2.933,3.08,3.227,3.373,3.52,0,0.183,0.883,1.425,1.427,1.427,1.427,1.427,1.467,1.65,1.833,2.017,2.2,2.383,2.567,2.75,2.933,3.117,3.3,3.483,3.667,3.85,4.033,4.217,4.4,0,0.22,0.929,1.327,1.383,1.567,1.567,1.567,1.76,1.98,2.2,2.42,2.64,2.86,3.08,3.3,3.52,3.74,3.96,4.18,4.4,4.62,4.84,5.06,5.28,0,0.257,0.961,1.294,1.338,1.603,1.664,1.797,2.053,2.31,2.567,2.823,3.08,3.337,3.593,3.85,4.107,4.363,4.62,4.877,5.133,5.39,5.647,5.903,6.16,0,0.293,1,1.039,1.275,1.356,1.518,2.053,2.347,2.64,2.933,3.227,3.52,3.813,4.107,4.4,4.693,4.987,5.28,5.573,5.867,6.16,6.453,6.747,7.04,0,0.33,0.66,0.99,1.32,1.65,1.98,2.31,2.64,2.97,3.3,3.63,3.96,4.29,4.62,4.95,5.28,5.61,5.94,6.27,6.6,6.93,7.26,7.59,7.92,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.032,0.063,0.381,0.381,0.381,0.381,0.381,0.381,0.381,0.381,0.381,0.381,0.412,0.443,0.475,0.507,0.538,0.57,0.602,0.633,0.665,0.697,0.728,0.76,0,0.063,0.063,0.382,0.415,0.415,0.415,0.443,0.507,0.57,0.633,0.697,0.76,0.823,0.887,0.95,1.013,1.077,1.14,1.203,1.267,1.33,1.393,1.457,1.52,0,0.095,0.095,0.376,0.379,0.475,0.57,0.665,0.76,0.855,0.95,1.045,1.14,1.235,1.33,1.425,1.52,1.615,1.71,1.805,1.9,1.995,2.09,2.185,2.28,0,0.127,0.127,0.377,0.402,0.633,0.76,0.887,1.013,1.14,1.267,1.393,1.52,1.647,1.773,1.9,2.027,2.153,2.28,2.407,2.533,2.66,2.787,2.913,3.04,0,0.158,0.158,0.158,0.425,0.792,0.95,1.108,1.267,1.425,1.583,1.742,1.9,2.058,2.217,2.375,2.533,2.692,2.85,3.008,3.167,3.325,3.483,3.642,3.8,0,0.19,0.19,0.19,0.311,0.662,0.662,1.001,1.52,1.71,1.9,2.09,2.28,2.47,2.66,2.85,3.04,3.23,3.42,3.61,3.8,3.99,4.18,4.37,4.56,0,0.222,0.222,0.222,0.26,0.516,0.856,1.552,1.773,1.995,2.217,2.438,2.66,2.882,3.103,3.325,3.547,3.768,3.99,4.212,4.433,4.655,4.877,5.098,5.32,0,0.253,0.253,0.253,0.467,0.661,0.811,1.166,1.166,2.28,2.533,2.787,3.04,3.293,3.547,3.8,4.053,4.307,4.56,4.813,5.067,5.32,5.573,5.827,6.08,0,0.285,0.57,0.855,1.14,1.425,1.71,1.995,2.28,2.565,2.85,3.135,3.42,3.705,3.99,4.275,4.56,4.845,5.13,5.415,5.7,5.985,6.27,6.555,6.84,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.027,0.053,0.08,0.107,0.133,0.16,0.187,0.213,0.24,0.267,0.293,0.32,0.347,0.373,0.4,0.427,0.453,0.48,0.507,0.533,0.56,0.587,0.613,0.64,0,0.053,0.107,0.16,0.213,0.267,0.32,0.373,0.427,0.48,0.533,0.587,0.64,0.693,0.747,0.8,0.853,0.907,0.96,1.013,1.067,1.12,1.173,1.227,1.28,0,0.08,0.08,0.08,0.32,0.4,0.48,0.56,0.64,0.72,0.8,0.88,0.96,1.04,1.12,1.2,1.28,1.36,1.44,1.52,1.6,1.68,1.76,1.84,1.92,0,0.107,0.107,0.107,0.295,0.533,0.64,0.747,0.853,0.96,1.067,1.173,1.28,1.387,1.493,1.6,1.707,1.813,1.92,2.027,2.133,2.24,2.347,2.453,2.56,0,0.133,0.133,0.133,0.133,0.667,0.667,0.933,1.067,1.2,1.333,1.467,1.6,1.733,1.867,2,2.133,2.267,2.4,2.533,2.667,2.8,2.933,3.067,3.2,0,0.16,0.16,0.16,0.16,0.16,0.16,0.366,0.747,1.44,1.6,1.76,1.92,2.08,2.24,2.4,2.56,2.72,2.88,3.04,3.2,3.36,3.52,3.68,3.84,0,0.187,0.187,0.187,0.187,0.187,0.187,0.251,0.715,1.68,1.867,2.053,2.24,2.427,2.613,2.8,2.987,3.173,3.36,3.547,3.733,3.92,4.107,4.293,4.48,0,0.213,0.213,0.213,0.213,0.213,0.273,0.399,0.649,0.738,0.868,1.054,2.56,2.773,2.987,3.2,3.413,3.627,3.84,4.053,4.267,4.48,4.693,4.907,5.12,0,0.24,0.48,0.72,0.96,1.2,1.44,1.68,1.92,2.16,2.4,2.64,2.88,3.12,3.36,3.6,3.6,4.08,4.32,4.56,4.8,5.04,5.28,5.52,5.76],
   10: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.037,0.588,0.588,0.588,0.588,0.874,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0.934,0,0.073,0.488,0.488,0.488,0.488,0.868,0.877,0.877,0.877,0.877,0.877,0.88,0.953,1.027,1.1,1.173,1.247,1.32,1.393,1.467,1.54,1.613,1.687,1.76,0,0.11,0.491,0.491,0.491,0.55,0.86,0.86,0.88,0.99,1.1,1.21,1.32,1.43,1.54,1.65,1.76,1.87,1.98,2.09,2.2,2.31,2.42,2.53,2.64,0,0.147,0.494,0.494,0.587,0.733,0.88,1.027,1.173,1.32,1.467,1.613,1.76,1.907,2.053,2.2,2.347,2.493,2.64,2.787,2.933,3.08,3.227,3.373,3.52,0,0.183,1,1,1,1,1.1,1.283,1.467,1.65,1.833,2.017,2.2,2.383,2.567,2.75,2.933,3.117,3.3,3.483,3.667,3.85,4.033,4.217,4.4,0,0.22,1,1,1,1.1,1.32,1.54,1.76,1.98,2.2,2.42,2.64,2.86,3.08,3.3,3.52,3.74,3.96,4.18,4.4,4.62,4.84,5.06,5.28,0,0.257,1,1,1.027,1.283,1.54,1.797,2.053,2.31,2.567,2.823,3.08,3.337,3.593,3.85,4.107,4.363,4.62,4.877,5.133,5.39,5.647,5.903,6.16,0,0.293,1,1,1.173,1.467,1.76,2.053,2.347,2.64,2.933,3.227,3.52,3.813,4.107,4.4,4.693,4.987,5.28,5.573,5.867,6.16,6.453,6.747,7.04,0,0.33,1,1.107,1.32,1.32,1.98,2.31,2.64,2.97,3.3,3.63,3.96,4.29,4.62,4.95,5.28,5.61,5.94,6.27,6.6,6.93,7.26,7.59,7.92,0,0.367,0.733,1.1,1.467,1.833,2.2,2.567,2.933,3.3,3.667,4.033,4.4,4.767,5.133,5.5,5.867,6.233,6.6,6.967,7.333,7.7,8.067,8.433,8.8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.032,0.063,0.276,0.276,0.276,0.276,0.768,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0.845,0,0.063,0.127,0.352,0.352,0.352,0.38,0.768,0.845,0.845,0.845,0.845,0.845,0.845,0.887,0.95,1.013,1.077,1.14,1.203,1.267,1.33,1.393,1.457,1.52,0,0.095,0.19,0.428,0.428,0.475,0.57,0.768,0.845,0.855,0.95,1.045,1.14,1.235,1.33,1.425,1.52,1.615,1.71,1.805,1.9,1.995,2.09,2.185,2.28,0,0.127,0.253,0.497,0.507,0.633,0.76,0.887,1.013,1.14,1.267,1.393,1.52,1.647,1.773,1.9,2.027,2.153,2.28,2.407,2.533,2.66,2.787,2.913,3.04,0,0.158,0.317,0.67,0.67,0.792,0.95,1.108,1.267,1.425,1.583,1.742,1.9,2.058,2.217,2.375,2.533,2.692,2.85,3.008,3.167,3.325,3.483,3.642,3.8,0,0.19,0.19,0.67,0.76,0.95,1.14,1.33,1.52,1.71,1.9,2.09,2.28,2.47,2.66,2.85,3.04,3.23,3.42,3.61,3.8,3.99,4.18,4.37,4.56,0,0.222,0.222,0.386,0.46,1.108,1.33,1.552,1.773,1.995,2.217,2.438,2.66,2.882,3.103,3.325,3.547,3.768,3.99,4.212,4.433,4.655,4.877,5.098,5.32,0,0.253,0.253,0.253,0.27,0.52,1.52,1.773,2.027,2.28,2.533,2.787,3.04,3.293,3.547,3.8,4.053,4.307,4.56,4.813,5.067,5.32,5.573,5.827,6.08,0,0.285,0.285,0.285,0.372,0.51,0.748,1.995,2.28,2.565,2.85,3.135,3.42,3.705,3.99,4.275,4.56,4.845,5.13,5.415,5.7,5.985,6.27,6.555,6.84,0,0.317,0.633,0.95,1.267,1.583,1.9,2.217,2.533,2.85,3.167,3.483,3.8,4.117,4.433,4.75,5.067,5.383,5.7,6.017,6.333,6.65,6.967,7.283,7.6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.027,0.053,0.08,0.107,0.133,0.16,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0.746,0,0.053,0.107,0.16,0.213,0.267,0.32,0.752,0.752,0.752,0.752,0.752,0.752,0.752,0.752,0.8,0.853,0.907,0.96,1.013,1.067,1.12,1.173,1.227,1.28,0,0.08,0.16,0.24,0.32,0.4,0.48,0.712,0.77,0.77,0.8,0.88,0.96,1.04,1.12,1.2,1.28,1.36,1.44,1.52,1.6,1.68,1.76,1.84,1.92,0,0.107,0.213,0.32,0.427,0.533,0.64,0.712,0.853,0.96,1.067,1.173,1.28,1.387,1.493,1.6,1.707,1.813,1.92,2.027,2.133,2.24,2.347,2.453,2.56,0,0.133,0.267,0.4,0.533,0.667,0.8,0.8,1.067,1.2,1.333,1.467,1.6,1.733,1.867,2,2.133,2.267,2.4,2.533,2.667,2.8,2.933,3.067,3.2,0,0.16,0.16,0.48,0.64,0.8,0.96,0.96,1.28,1.44,1.6,1.76,1.92,2.08,2.24,2.4,2.56,2.72,2.88,3.04,3.2,3.36,3.52,3.68,3.84,0,0.187,0.187,0.187,0.187,0.533,1.12,1.12,1.493,1.68,1.867,2.053,2.24,2.427,2.613,2.8,2.987,3.173,3.36,3.547,3.733,3.92,4.107,4.293,4.48,0,0.213,0.213,0.213,0.213,0.213,0.353,0.713,0.713,1.92,2.133,2.347,2.56,2.773,2.987,3.2,3.413,3.627,3.84,4.053,4.267,4.48,4.693,4.907,5.12,0,0.24,0.24,0.24,0.24,0.24,0.241,0.417,0.545,0.667,2.4,2.64,2.88,3.12,3.36,3.6,3.84,4.08,4.32,4.56,4.8,5.04,5.28,5.52,5.76,0,0.267,0.533,0.8,1.067,1.333,1.6,1.867,2.133,2.4,2.667,2.933,3.2,3.467,3.467,4,4.267,4.533,4.8,5.067,5.333,5.6,5.867,6.133,6.4]
 };
+// Kind B (list words + random padding): the share of each way to build a password of length L, in the order the script lists the builds (0 = rare, not used).
+const PRIORS_SRC = {
+  6: [0,0,0,0,0.999231,0],
+  7: [0,0,0,0,0.0155887,0.483128,0.223648,0,0.27684,0],
+  8: [0,0.216164,0,0,0,0.00505288,0.383495,0.059139,0.105684,0.0055404,0.0827178,0.0465064,0.00352135,0.0921238],
+  9: [0,0.122474,0,0,0,0,0,0,0,0.302748,0.131994,0.0788602,0.00261806,0.210877,0.0242832,0.0533527,0,0.0488697,0.023335],
+  10: [0.0112183,0.0212099,0.0637226,0.228859,0,0,0,0,0,0,0.0335389,0,0,0.100985,0,0.0622124,0.038295,0.152275,0,0.0782639,0.0416579,0.00815945,0.0735793,0.0654153,0.0124316,0.00739939]
+};
+// Kind B: expected characters still to brute force by play: g = 1..3 guesses left, u = 0..L hidden characters, six steps of the best chance right now; flat, three decimals.
+const BTAB_SRC = {
+  6: [0,0,0,0,0,0,1,1,1,1,1,0,2,2,1.541,1.667,1.635,0.851,3,3,2.169,2.364,2.467,1.71,3.036,3.036,3.036,3.333,3,2.454,3.619,3.619,3.619,3.571,3.417,3.063,6,6,6,6,6,6,0,0,0,0,0,0,1,1,1,1,0,0,1.979,1.519,1.724,1,0.729,0.813,2.726,1.922,2.266,1.865,1.515,1.667,3,2.589,2.835,3.006,2.316,2.073,3.464,3.464,3.572,3.246,2.593,2.89,6,6,6,6,6,6,0,0,0,0,0,0,1,1,0,0,0,0,1.979,1.421,0.843,0.553,0.782,0.779,2.875,1.937,1.717,1.51,1.481,1.552,2.903,2.625,2.653,2.624,2.091,2.301,3.33,3.397,3.392,3.199,3.187,3.222,4.317,4.317,4.317,4.317,4.317,4.317],
+  7: [0,0,0,0,0,0,1,1,1,1,1,0.027,1.997,1.667,1.739,1.652,1.697,0.948,2.944,2.5,2.325,2.419,2.404,1.764,3.636,3.24,3.063,3.246,2.987,2.537,4,4,4.036,3.902,3.765,3.5,4.5,4.5,4.5,4.615,4.5,5,7,7,7,7,7,7,0,0,0,0,0,0,1,1,1,0.2,0,0.02,1.99,1.623,1.554,0.923,0.863,0.83,2.895,2.26,1.977,1.571,1.639,1.687,3.043,2.813,2.772,2.363,2.408,2.264,3.563,3.47,3.507,3.369,3.067,2.783,4.64,4.179,4.257,4.412,4.167,3.75,7,7,7,7,7,7,0,0,0,0,0,0,1,1,0,0.071,0.023,0.093,1.984,1.377,0.765,0.753,0.804,0.739,2.701,1.855,1.335,1.404,1.483,1.469,2.425,2.394,2.321,2.078,2.025,2.059,3.061,3.209,3.273,2.884,2.725,2.635,3.975,4.104,4.069,3.967,3.891,4.219,5.025,5.025,5.025,5.025,5.025,5.025],
+  8: [0,0,0,0,0,0,1,1,1,1,1,0.022,2,1.375,1.494,1.617,1.558,0.824,2.991,2.016,2.279,2.25,2.304,1.615,3.556,3,3.116,2.986,2.929,2.276,3.867,3.892,3.726,3.636,3.382,3.172,4.714,5.063,4.48,4.286,4.125,4.391,7,7,7,7,7,7,8,8,8,8,8,8,0,0,0,0,0,0,1,1,1,0.222,0.011,0.008,1.977,1.347,1.526,0.953,0.77,0.776,2.856,1.875,2.154,1.57,1.582,1.47,3.153,2.56,2.594,2.233,2.256,1.993,3.534,3.225,3.168,3.012,2.846,2.686,4.034,4.024,3.974,3.994,3.569,3.94,4.95,5.14,5.169,5.169,5.169,5.169,8,8,8,8,8,8,0,0,0,0,0,0,1,1,0.105,0.083,0,0.012,1.96,1.558,0.855,0.681,0.75,0.686,2.744,1.972,1.5,1.231,1.43,1.349,2.861,2.34,2.011,1.904,1.851,1.849,3.101,2.868,2.829,2.652,2.656,2.535,3.732,3.718,3.632,3.559,3.459,3.139,4.594,4.653,4.723,4.909,5.06,4.52,5.641,5.641,5.641,5.641,5.641,5.641],
+  9: [0,0,0,0,0,0,1,1,1,1,1,0.017,2,1.565,1.612,1.477,1.5,0.738,2.994,2.182,2.407,2.013,2.158,1.517,3.75,2.643,2.983,2.76,2.95,2.16,4.222,3.548,3.414,3.395,3.149,2.837,4.175,4.175,3.887,4.016,4.089,3.578,5.133,5.133,4.806,4.846,4.222,4.667,8,8,8,8,8,8,9,9,9,9,9,9,0,0,0,0,0,0,1,1,1,0.182,0.026,0.005,1.997,1.611,1.646,0.817,0.694,0.724,2.972,2,2.16,1.513,1.452,1.431,3.286,2.491,2.675,1.982,2.097,1.905,3.422,2.858,2.953,2.603,2.718,2.443,3.824,3.531,3.527,3.272,3.368,2.884,4.268,4.364,4.171,4.007,3.9,4.182,5.375,5.318,4.939,5.25,5.25,5.25,9,9,9,9,9,9,0,0,0,0,0,0,1,1,0.1,0,0,0,1.99,1.526,0.688,0.677,0.588,0.696,2.849,1.825,1.446,1.216,0.987,1.403,2.767,1.986,1.992,1.752,1.673,1.76,2.744,2.579,2.458,2.314,2.183,2.195,3.28,3.268,3.032,2.918,3.021,2.718,3.992,4.041,3.832,3.725,3.512,3.467,4.88,4.879,4.937,4.758,4.758,4.773,5.878,5.878,5.878,5.878,5.878,5.878],
+  10: [0,0,0,0,0,0,1,1,1,1,1,0.002,1.987,1.545,1.415,1.436,1.429,0.634,2.949,2,1.843,1.859,1.953,1.391,3.616,2.357,2.379,2.451,2.615,1.947,3.7,3.105,3.221,3.049,3.024,2.458,3.875,3.595,3.837,3.513,3.54,3.205,5,4.441,4.197,4.256,4.492,4.224,5.8,5.19,5.424,4.946,4.364,5.7,9,9,9,9,9,9,10,10,10,10,10,10,0,0,0,0,0,0,1,1,1,0.182,0.017,0.011,1.991,1.48,1.297,0.909,0.442,0.632,2.927,1.762,1.689,1.3,1.265,1.255,3.02,2.056,1.973,1.915,1.653,1.631,2.75,2.371,2.534,2.41,2.142,1.969,3.226,3.048,2.897,2.978,2.858,2.406,3.685,3.68,3.652,3.758,3.947,3.007,4.657,4.459,4.419,4.672,4.265,4.016,4.778,5.221,5.478,5.5,5.5,5.5,10,10,10,10,10,10,0,0,0,0,0,0,1,1,0,0.4,0,0.051,1.971,1.357,0.64,0.9,0.483,0.69,2.859,1.569,1.524,1.17,1.218,1.347,2.867,1.93,1.422,1.719,1.528,1.6,2.524,2.423,2,1.992,1.755,1.91,2.833,2.649,2.438,2.338,2.301,2.23,3.446,3.253,3.322,3.038,2.871,2.708,4.149,4.011,4.11,3.982,3.588,3.563,4.974,5.005,4.813,4.913,3.909,4.585,5.957,5.957,5.957,5.957,5.957,5.957]
+};
+// Played presses for a whole job, per kind and length: [characters to brute force at the start, then layers per slot 0,1,2,3,9 x strength 2,3,4,5,6,8,10]; three decimals.
+const START_SRC = {
+  A4: [2.09,1.278,1.078,1,1,1,1,1,3.45,2.493,2,1.945,1.535,1,1,5.444,3.94,3,2.607,2,2,1.615,7.448,5.053,4,3.058,3,2,2,19.436,13.038,10,8,7,5,4],
+  A5: [2.198,1.28,1.023,1.002,1,1,1,1,4.098,2.973,2.288,2,1.975,1.319,1,6.594,4.725,3.765,3,2.817,2,2,9.068,6.217,4.979,4,3.428,2.995,2,24.092,16.233,12.313,10,8.443,6.52,5],
+  A6: [2.554,1.511,1.088,1.021,1.002,1,1,1,4.854,3.428,2.882,2.228,2,1.884,1.298,7.834,5.492,4.172,3.66,3,2.396,2,10.848,7.496,5.917,4.942,4,3,2.977,28.84,19.488,14.921,12,10,7.983,6],
+  A7: [2.351,1.358,1.038,1.007,1.002,1.002,1,1,5.357,3.856,3.056,2.683,2.164,1.998,1.758,8.835,6.137,4.925,3.998,3.458,2.968,2.002,12.363,8.537,6.673,5.369,4.793,3.888,3,33.33,22.538,17.046,13.97,11.83,8.998,7],
+  A8: [2.242,1.278,1.046,1.026,1.013,1.008,1,1,5.859,4.139,3.297,2.952,2.54,2,1.961,9.816,6.901,5.306,4.449,3.97,3,2.805,13.831,9.568,7.326,6.022,5.05,4,3.184,37.858,25.596,19.345,15.791,13.046,10,8],
+  A9: [1.489,1.021,1.006,1.005,1.003,1.003,1,1,6.09,4.319,3.532,2.989,2.742,2.018,1.995,10.563,7.379,5.848,4.906,4.039,3.096,2.994,15.074,10.374,8.041,6.673,5.784,4.361,3.946,42.034,28.386,21.539,17.382,14.791,11.015,9],
+  A10: [1.292,1.069,1.052,1.053,1.042,1.028,1.018,1,6.499,4.63,3.817,3.092,2.925,2.121,2,11.472,8.014,6.218,5.132,4.473,3.672,3,16.402,11.338,8.811,7.112,6.058,4.978,4,46.449,31.326,23.834,19.151,16.077,12.162,10],
+  B6: [4.317,2.499,1.986,1.784,1.422,1,1,1,5.554,3.981,3,2.764,2,2,1.826,8.525,5.976,4.701,3.987,3,2.839,2,11.53,7.982,6,5,4,3,3,29.519,19.988,15,12,10,8,6],
+  B7: [5.025,2.917,2.145,1.922,1.714,1.408,1,1,6.431,4.567,3.632,2.998,2.715,2,1.998,9.935,6.902,5.193,4.218,3.958,3,2.368,13.453,9.14,6.999,5.947,5,3.999,3,34.445,23.115,17.628,14,12,9,7],
+  B8: [5.641,3.168,2.375,1.95,1.799,1.582,1,1,7.257,5.079,3.982,3.196,2.978,2,2,11.254,7.751,5.975,4.986,4,3,2.987,15.248,10.421,7.976,6.567,5.588,4,3.736,39.272,26.393,19.978,16,13.56,10,8],
+  B9: [5.878,3.268,2.466,2.052,1.873,1.731,1.305,1,7.94,5.524,4.301,3.71,3,2.59,2,12.427,8.547,6.636,5.354,4.733,3.818,3,16.934,11.552,8.898,7.098,6,4.963,4,43.974,29.58,22.3,17.992,15,11.51,9],
+  B10: [5.957,3.309,2.477,2.046,1.816,1.692,1.377,1,8.462,5.913,4.647,3.92,3.223,2.857,2,13.477,9.227,7.121,5.933,4.992,3.998,3,18.453,12.572,9.675,7.935,6.805,5,4,48.483,32.624,24.672,19.929,16.802,12.864,10]
+};
 // </DATA>
 
   // ---------------------------------------------------------------------------------------------------------------
   // Constants
   // ---------------------------------------------------------------------------------------------------------------
-  const VERSION = '0.2.3';
+  const VERSION = '0.3.0';
   const NARROW_PX = 700;            // a panel narrower than this gets the block layout (phones, tablets)
   const INSTANCE_KEY = '__kscrkInstance';
   const SCHEMA = 2;                       // saved wrong guesses: 2 = a count per wrong guess ([slot, code, times]); 1 (0.1.0) = [slot, code]
@@ -127,8 +179,19 @@ const F_SRC = {
   const CROSS_PX = 26;                    // kept free for Torn's "Abandon target" cross
   const UNSEEN_WEIGHT = DATA_INFO.unseenWeight;
   const CAPTCHA_SELECTOR = '[class*="captcha" i], [id*="captcha" i]';
-  const SUPPORTED_TYPES = new Set(['COLLEAGUE', 'EX-BOYFRIEND', 'EX-GIRLFRIEND', 'EX-HUSBAND', 'EX-WIFE', 'FRIEND', 'INFORMANT', 'JUROR',
-    'NEIGHBOR', 'NEIGHBOUR', 'ONLINE ADVERSARY', 'ROMANTIC INTEREST']);
+  const MAX_LAYERS = 9;                   // encryption layers per slot
+  const MAX_SLOTS_RANDOM = 24;            // longest password of a random (C or unknown) target that is read
+  const QUOTE_MAX = 60;                   // Torn's own text is quoted up to this many characters
+  // Which kind of password Torn builds for each target type. A = one word of the public list, B = list word(s) with random padding,
+  // C = random characters. A type that is not in this table is treated like C, without pay ('U').
+  const KIND = {};
+  for (const t of ['COLLEAGUE', 'EX-BOYFRIEND', 'EX-GIRLFRIEND', 'EX-HUSBAND', 'EX-WIFE', 'FRIEND', 'INFORMANT', 'JUROR',
+    'NEIGHBOR', 'NEIGHBOUR', 'ONLINE ADVERSARY', 'ROMANTIC INTEREST', 'HACKER', 'POLICE OFFICER']) KIND[t] = 'A';
+  for (const t of ['JUDGE', 'DOCTOR', 'GOVERNMENT OFFICIAL', 'POLITICIAN', 'PORNOGRAPHY NETWORK', 'CAMPUS NETWORK', 'HEALTH SERVICE',
+    'GAMES DEVELOPER', 'RIVAL CORPORATION', 'POLICE DEPARTMENT', 'CRIME SYNDICATE', 'CRIMINAL SYNDICATE']) KIND[t] = 'B';
+  for (const t of ['GOVERNMENT', 'INTERNET SERVICE PROVIDER', 'ARMED FORCES', 'INTELLIGENCE AGENCY']) KIND[t] = 'C';
+  const SUPPORTED_TYPES = new Set(Object.keys(KIND));
+  function kindOf(type) { return KIND[String(type || '').toUpperCase()] || 'U'; }
 
   // ---------------------------------------------------------------------------------------------------------------
   // Pure helpers (no DOM, no storage): these are what the tests exercise.
@@ -161,12 +224,28 @@ const F_SRC = {
     return m ? { slot: +m[1], of: m[2] === undefined ? null : +m[2] } : null;
   }
 
+  // Torn's own text, cut to QUOTE_MAX characters, for the reason of a CHECKING row (set with textContent, never as HTML).
+  function quote(t) { return cleanText(String(t === null || t === undefined ? '' : t)).slice(0, QUOTE_MAX); }
+
+  // "Slot 2, 1 encryption" or "Slot 1 of 6, 3 encryption" (a hidden slot that still has layers; text after the word "encryption" is accepted).
+  function parseEncLabel(label) {
+    const m = /^Slot (\d+)(?: of (\d+))?, (\d+) encryption/.exec(cleanText(label));
+    return m ? { slot: +m[1], of: m[2] === undefined ? null : +m[2], k: +m[3] } : null;
+  }
+
   // "3 guesses, 6 slots, . . o d . s, no encryption" / "3 guesses, 7 slots, no chars found, no encryption" / "no guesses, ...".
+  // The last part is "no encryption" or "K encryption" / "K total encryption" (K layers on the whole row).
   function parseSummary(label) {
     if (typeof label !== 'string') return { ok: false, kind: 'checking', reason: 'summary not read' };
     const parts = label.replace(/\s+/g, ' ').trim().split(', ');
     if (parts.length < 4) return { ok: false, kind: 'checking', reason: 'summary not understood' };
-    if (parts[parts.length - 1] !== 'no encryption') return { ok: false, kind: 'unsupported', reason: 'encrypted or unknown encryption text' };
+    const tail = parts[parts.length - 1];
+    let layers = 0;
+    if (tail !== 'no encryption') {
+      const em = /^(\d+)(?: total)? encryption/.exec(tail);
+      if (!em) return { ok: false, kind: 'checking', reason: 'summary ends "' + quote(tail) + '"' };
+      layers = +em[1];
+    }
     const gm = /^(?:(\d+) guess(?:es)?|no guesses)$/i.exec(parts[0]);
     if (!gm) return { ok: false, kind: 'checking', reason: 'guess count not understood' };
     const g = gm[1] === undefined ? 0 : +gm[1];
@@ -187,17 +266,32 @@ const F_SRC = {
         pattern.push(c);
       }
     }
-    return { ok: true, g, n, pattern };
+    return { ok: true, g, n, pattern, layers, tail };
   }
 
   function failRow(m, status, reason) { m.status = status; m.reason = reason; return m; }
 
-  // One job row from what was read on the page. parts = { type, service, slots: [{ encrypted, aria, inputLabel, hasInput, discovered }], summary }.
+  // The nerve of one BRUTE FORCE press: the button's own aria-label ("Brute force, 7 nerve"), else the number in the button's nerve element
+  // (only when the button text says "Brute force"). null = not readable.
+  function readBfNerve(button) {
+    const a = parseBfNerve(button.label);
+    if (a !== null) return a;
+    if (/brute force/i.test(button.text || '') && /^\d+$/.test(cleanText(button.nerveText))) {
+      const n = +cleanText(button.nerveText);
+      if (n > 0) return n;
+    }
+    return null;
+  }
+
+  // One job row from what was read on the page. parts = { type, service, slots: [{ encrypted, aria, inputLabel, hasInput, discovered }], summary, button }.
   // status: 'ok' (advice possible), 'ready' (all characters found), 'checking' (cannot read it with certainty), 'unsupported'.
+  // kind: 'A' (word of the list), 'B' (list words + random padding), 'C' (random), 'U' (unknown target type, treated like C).
+  // layers[i] = encryption layers left on slot i (a slot with layers left is hidden: known[i] is -1).
   function modelRow(parts) {
-    const m = { status: 'checking', reason: '', key: null, type: null, service: '', L: 0, known: [], g: 0, bfNerve: null, buttonActive: false, buttonInactive: false };
+    const m = { status: 'checking', reason: '', key: null, type: null, kind: null, service: '', L: 0, known: [], layers: [], layerSum: 0, g: 0, bfNerve: null, bfLabel: '', buttonActive: false, buttonInactive: false };
     if (parts.button) {
-      m.bfNerve = parseBfNerve(parts.button.label);
+      m.bfLabel = cleanText(parts.button.label);
+      m.bfNerve = readBfNerve(parts.button);
       m.buttonActive = !parts.button.disabled;
       m.buttonInactive = !!parts.button.disabled;
     }
@@ -205,20 +299,34 @@ const F_SRC = {
     if (!type) return failRow(m, 'checking', 'target type not read');
     m.type = type;
     m.service = cleanText(parts.service);
-    if (!SUPPORTED_TYPES.has(type.toUpperCase())) return failRow(m, 'unsupported', 'target type ' + type);
+    m.kind = kindOf(type);
     const n = parts.slots.length;
     m.L = n;
     if (n === 0) return failRow(m, 'checking', 'no slots read');
     if (!m.service) return failRow(m, 'checking', 'service not read');
     m.key = [type.toUpperCase(), m.service.toUpperCase(), n].join('|');
-    if (n < 4 || n > 10) return failRow(m, 'unsupported', 'password length ' + n);
-    if (parts.slots.some((s) => s.encrypted)) return failRow(m, 'unsupported', 'encrypted job');
-    const known = [];
+    if (m.kind === 'A' || m.kind === 'B') { if (n < 4 || n > 10) return failRow(m, 'unsupported', 'password length ' + n); }
+    else if (n > MAX_SLOTS_RANDOM) return failRow(m, 'unsupported', 'password length ' + n);
+    const known = [], layers = [];
     for (let i = 0; i < n; i++) {
       const s = parts.slots[i];
+      const reads = () => 'slot ' + (i + 1) + ' reads "' + quote(s.aria || (s.hasInput ? s.inputLabel : '')) + '"';
+      // the encryption text is tried first: a slot with an aria-label is otherwise taken as a found character
+      let k = null;
+      for (const t of [s.aria, s.hasInput ? s.inputLabel : null]) {
+        if (typeof t !== 'string') continue;
+        const e = parseEncLabel(t);
+        if (!e) continue;
+        if (e.slot !== i + 1 || (e.of !== null && e.of !== n)) return failRow(m, 'checking', 'slot numbers differ');
+        if (e.k < 1 || e.k > MAX_LAYERS || (k !== null && k !== e.k)) return failRow(m, 'checking', reads());
+        k = e.k;
+      }
+      if (s.encrypted && k === null) return failRow(m, 'checking', reads());     // the class says encrypted, no number was read
+      if (k !== null) { known.push(-1); layers.push(k); continue; }
+      layers.push(0);
       if (s.aria) {
         const f = parseFoundLabel(s.aria);
-        if (!f) return failRow(m, 'checking', 'unknown text in slot ' + (i + 1));
+        if (!f) return failRow(m, 'checking', /encrypt/i.test(s.aria) ? reads() : 'unknown text in slot ' + (i + 1));
         if (f.slot !== i + 1 || (f.of !== null && f.of !== n)) return failRow(m, 'checking', 'slot numbers differ');
         const c = normalizeChar(f.ch);
         if (c === null) return failRow(m, 'checking', 'unknown character in slot ' + (i + 1));
@@ -226,25 +334,29 @@ const F_SRC = {
         known.push(c);
       } else if (s.hasInput && typeof s.inputLabel === 'string') {
         const h = parseHiddenLabel(s.inputLabel);
-        if (!h) return failRow(m, /Slot \d+/.test(s.inputLabel) ? 'unsupported' : 'checking', /Slot \d+/.test(s.inputLabel) ? 'unknown text in slot ' + (i + 1) + ' (encryption?)' : 'unknown text in slot ' + (i + 1));
+        if (!h) return failRow(m, 'checking', /encrypt/i.test(s.inputLabel) ? reads() : 'unknown text in slot ' + (i + 1));
         if (h.slot !== i + 1 || (h.of !== null && h.of !== n)) return failRow(m, 'checking', 'slot numbers differ');
         known.push(-1);
       } else {
         return failRow(m, 'checking', 'slot ' + (i + 1) + ' not readable');
       }
     }
+    const layerSum = layers.reduce((a, b) => a + b, 0);
     m.known = known;
+    m.layers = layers;
+    m.layerSum = layerSum;
     const sum = parseSummary(parts.summary);
     if (!sum.ok) return failRow(m, sum.kind, sum.reason);
     if (sum.n !== n) return failRow(m, 'checking', 'slots and summary differ');
     for (let i = 0; i < n; i++) if (sum.pattern[i] !== known[i]) return failRow(m, 'checking', 'slots and summary differ');
+    if (sum.layers !== layerSum) return failRow(m, 'checking', 'summary ends "' + quote(sum.tail) + '", slots add up to ' + layerSum);
     if (sum.g > MAX_WRONG) return failRow(m, 'checking', 'guess count not understood');
     m.g = sum.g;
     m.status = known.every((c) => c >= 0) ? 'ready' : 'ok';
     return m;
   }
 
-  // ---- decision engine: the cost of one brute force against every possible single-character guess ----
+  // ---- decision engine, kind A: the cost of one brute force against every possible single-character guess ----
   const dictCache = {};
   function dictFor(L) {
     if (dictCache[L]) return dictCache[L];
@@ -288,20 +400,24 @@ const F_SRC = {
 
   // Returns [act, tot, exp]; act is null for BRUTE FORCE, else [slot (0-based), character code, chance].
   // exp = the expected number of BRUTE FORCE presses still to come when the advice is followed (the value that decides the advice;
-  // no guesses left or no word fits: every hidden character, i.e. u). 0.2.0 only hands the number out, the choice is unchanged.
-  function decide(d, ix, open, g) {
+  // no guesses left or no word fits: every hidden character, i.e. u). locked[p] (0.3.0) = slot p still has an encryption layer: it is
+  // counted everywhere as before, but it is never chosen as the guess.
+  function decide(d, ix, open, g, locked) {
     const u = open.length, mt = marginals(d, ix, open), m = mt[0], tot = mt[1];
     let act = null, exp = u;
     if (g > 0 && ix.length) {
       let eb = 0;
       for (const p of open) for (let c = 0; c < 36; c++) { const x = m[p][c]; if (x > 0) eb += x / tot * cost(d, g, u - 1, x); }
       let best = 1 + eb / u;
-      for (const p of open) for (let c = 0; c < 36; c++) {
-        const x = m[p][c];
-        if (x <= 0 || x / tot < 0.03) continue;
-        const pr = x / tot;
-        const v = pr * cost(d, g, u - 1, x) + (1 - pr) * cost(d, g - 1, u, Math.max(tot - x, 0.01));
-        if (v < best - 1e-9) { best = v; act = [p, c, pr]; }
+      for (const p of open) {
+        if (locked && locked[p]) continue;
+        for (let c = 0; c < 36; c++) {
+          const x = m[p][c];
+          if (x <= 0 || x / tot < 0.03) continue;
+          const pr = x / tot;
+          const v = pr * cost(d, g, u - 1, x) + (1 - pr) * cost(d, g - 1, u, Math.max(tot - x, 0.01));
+          if (v < best - 1e-9) { best = v; act = [p, c, pr]; }
+        }
       }
       exp = best;
     }
@@ -320,41 +436,225 @@ const F_SRC = {
     return out;
   }
 
-  // The advice for one readable row. model = modelRow(...) with status 'ok' or 'ready'; wrongs = known wrong guesses.
-  function computeAdvice(model, wrongs) {
-    if (model.status === 'ready') return { kind: 'ready', count: 0, first: [], bf: 0 };
-    const d = dictFor(model.L);
-    if (!d) return null;
-    const open = [];
-    for (let p = 0; p < model.L; p++) if (model.known[p] < 0) open.push(p);
-    const useWrongs = wrongs.filter((w) => model.known[w[0]] < 0);
-    const ix = candidates(d, model.known, useWrongs);
-    const res = decide(d, ix, open, model.g);
-    const first = ix.slice(0, 3).map((i) => d.ws[i]);
-    if (res[0]) return { kind: 'guess', slot: res[0][0], code: res[0][1], chance: res[0][2], count: ix.length, first, bf: res[2] };
-    return { kind: 'brute', reason: ix.length === 0 ? 'no known word fits' : model.g <= 0 ? 'no guesses left' : '', count: ix.length, first, bf: res[2] };
+  // ---- kind B: one list word or two list words together, with 0-3 random characters before and 0-3 after ----
+  const LIMIT_B = [Infinity, 0.6, 0.4, 0.3];       // the chance needed to guess, by guesses left (index 1-3)
+  const Q_EDGES = [0.2, 0.3, 0.4, 0.5, 0.6];       // six steps of "the best chance right now" for the table of expected presses
+  let bCache = null;
+  // The words Torn is known to use (no leading "-" in the list), per length, in list order.
+  function bWords() {
+    if (bCache) return bCache;
+    bCache = {};
+    for (let m = 4; m <= 10; m++) {
+      const ws = (DICT_SRC[m] || '').split(' ').filter((w) => w && w.charCodeAt(0) !== 45);
+      const M = new Uint8Array(ws.length * m);
+      for (let i = 0; i < ws.length; i++) for (let p = 0; p < m; p++) M[i * m + p] = codeOf(ws[i].charCodeAt(p));
+      bCache[m] = { n: ws.length, ws, M };
+    }
+    return bCache;
+  }
+  // Every way to build a password of length L: i random characters, then one word of m characters or two words, then j random characters.
+  const structCache = {};
+  function structuresB(L) {
+    if (structCache[L]) return structCache[L];
+    const out = [];
+    for (let i = 0; i <= 3; i++) for (let j = 0; j <= 3; j++) {
+      const m = L - i - j;
+      if (m >= 4) out.push([[i, m]]);
+      if (m >= 8) for (let a = 4; a <= m - 4; a++) out.push([[i, a], [i + a, m - a]]);
+    }
+    structCache[L] = out;
+    return out;
+  }
+  // The share of each build per length (built in; PRIORS_SRC holds 0 for a build that is rare). null = no model for this length.
+  const priorCache = {};
+  function priorsFor(L) {
+    if (priorCache[L] !== undefined) return priorCache[L];
+    const src = PRIORS_SRC[L], ss = structuresB(L);
+    let out = null;
+    if (src && src.length === ss.length) { out = []; ss.forEach((seg, k) => { if (src[k] > 0) out.push({ seg, pr: src[k] }); }); }
+    priorCache[L] = out;
+    return out;
+  }
+  // The chance of every character in every hidden slot. known = code or -1 per slot, bad = [[slot, code], ...] (known wrong guesses).
+  // collect = also the chance of every word at every place (for the text "likely: WORD in slots 3-8").
+  function posteriorB(L, known, bad, pri, collect) {
+    const B = bWords();
+    const m = Array.from({ length: L }, () => new Float64Array(36));
+    let tot = 0;
+    const badAt = Array.from({ length: L }, () => []);
+    for (const w of bad) badAt[w[0]].push(w[1]);
+    const acc = collect ? new Map() : null;
+    for (const s of pri) {
+      let w = s.pr;
+      const inWord = new Uint8Array(L), parts = [];
+      for (const [p0, n] of s.seg) {
+        const b = B[n], mm = Array.from({ length: n }, () => new Float64Array(36));
+        const fits = collect ? [] : null;
+        let cnt = 0;
+        for (let q = 0; q < n; q++) inWord[p0 + q] = 1;
+        for (let i = 0; i < b.n; i++) {
+          let fit = true;
+          for (let q = 0; q < n && fit; q++) { const c = b.M[i * n + q]; if (known[p0 + q] >= 0 ? known[p0 + q] !== c : badAt[p0 + q].includes(c)) fit = false; }
+          if (fit) { cnt++; if (fits) fits.push(i); for (let q = 0; q < n; q++) mm[q][b.M[i * n + q]]++; }
+        }
+        w *= cnt / b.n;
+        if (!cnt) break;
+        parts.push([p0, n, mm, cnt, fits]);
+      }
+      if (!w) continue;
+      for (let p = 0; p < L; p++) if (!inWord[p]) w *= known[p] >= 0 ? 1 / 36 : (36 - badAt[p].length) / 36;
+      tot += w;
+      for (const [p0, n, mm, cnt] of parts) for (let q = 0; q < n; q++) if (known[p0 + q] < 0) for (let c = 0; c < 36; c++) m[p0 + q][c] += w * mm[q][c] / cnt;
+      for (let p = 0; p < L; p++) if (!inWord[p] && known[p] < 0) for (let c = 0; c < 36; c++) if (!badAt[p].includes(c)) m[p][c] += w / (36 - badAt[p].length);
+      if (acc) for (const part of parts) {
+        const key = part[0] * 16 + part[1];
+        let arr = acc.get(key);
+        if (!arr) { arr = new Float64Array(B[part[1]].n); acc.set(key, arr); }
+        for (const i of part[4]) arr[i] += w / part[3];
+      }
+    }
+    return { m, tot, acc };
+  }
+  function qBucket(q) { let b = 0; while (b < 5 && q >= Q_EDGES[b]) b++; return b; }
+  // The expected number of characters still to brute force in a job of kind B (table made by playing solved jobs). null = not in the table.
+  function btab(L, g, u, qb) {
+    const t = BTAB_SRC[L];
+    if (!t || g < 1 || g > 3 || u < 0 || u > L) return null;
+    const v = t[((g - 1) * (L + 1) + u) * 6 + qb];
+    return Number.isFinite(v) ? v : null;
+  }
+  // The word that is at least 30 % likely at one place: { word, from, to, pct }, else null.
+  function likelyB(L, known, wr, pri) {
+    const r = posteriorB(L, known, wr, pri, true);
+    if (!(r.tot > 0)) return null;
+    const B = bWords();
+    let best = null;
+    for (const [key, arr] of r.acc) {
+      const p0 = Math.floor(key / 16), n = key % 16;
+      for (let i = 0; i < arr.length; i++) { const x = arr[i] / r.tot; if (x >= 0.3 && (!best || x > best.x)) best = { x, p0, n, i }; }
+    }
+    return best ? { word: B[best.n].ws[best.i], from: best.p0 + 1, to: best.p0 + best.n, pct: chancePct(best.x) } : null;
+  }
+  function adviceB(model, wr, open, locked, lay, opts) {
+    const L = model.L, u = open.length, known = model.known, g = model.g;
+    const noFit = { kind: 'brute', reason: 'no known word fits', count: 0, first: [], bf: u, cycles: lay + u, type: 'B', noFit: true };
+    const pri = (opts && opts.priors && opts.priors[L]) || priorsFor(L);
+    if (!pri || !pri.length) return noFit;
+    const nothing = known.every((c) => c < 0);
+    const r = posteriorB(L, known, wr, pri, false);
+    if (!(r.tot > 0)) return noFit;
+    let best = null;
+    for (const p of open) {
+      if (locked[p]) continue;
+      for (let c = 0; c < 36; c++) { const x = r.m[p][c] / r.tot; if (!best || x > best[2]) best = [p, c, x]; }
+    }
+    const q = best ? best[2] : 0, qb = nothing ? 0 : qBucket(q), t = btab(L, g, u, qb);
+    const bf = t === null ? u : Math.min(u, Math.max(0, t));
+    const guess = g > 0 && !nothing && best && q >= LIMIT_B[g];
+    const adv = guess ? { kind: 'guess', slot: best[0], code: best[1], chance: q } : { kind: 'brute', reason: g <= 0 ? 'no guesses left' : '' };
+    adv.count = 0; adv.first = []; adv.bf = bf; adv.cycles = lay + bf; adv.type = 'B'; adv.q = q; adv.tkey = [g, u, qb];
+    if (opts && opts.likely) adv.likely = likelyB(L, known, wr, pri);
+    return adv;
   }
 
-  // ---- ranking (0.2.0): average pay per expected nerve ----
+  // The advice for one readable row. model = modelRow(...) with status 'ok' or 'ready'; wrongs = known wrong guesses;
+  // opts = { priors (tests only: another share of the builds), likely (ask for the likely word of kind B) }.
+  // cycles = the layers left + the expected number of characters still to brute force (one cycle of a press takes one layer or one character).
+  function computeAdvice(model, wrongs, opts) {
+    const kind = model.kind || 'A';
+    if (model.status === 'ready') return { kind: 'ready', count: 0, first: [], bf: 0, cycles: 0, type: kind };
+    const L = model.L, layers = model.layers || [], open = [], locked = new Array(L).fill(false);
+    let lay = 0;
+    for (let p = 0; p < L; p++) if (model.known[p] < 0) { open.push(p); if (layers[p] > 0) { locked[p] = true; lay += layers[p]; } }
+    const u = open.length;
+    if (kind === 'C' || kind === 'U') return { kind: 'brute', reason: '', count: 0, first: [], bf: u, cycles: lay + u, type: kind };
+    const useWrongs = wrongs.filter((w) => model.known[w[0]] < 0);
+    if (kind === 'B') return adviceB(model, useWrongs, open, locked, lay, opts);
+    const d = dictFor(L);
+    if (!d) return null;
+    const ix = candidates(d, model.known, useWrongs);
+    const res = decide(d, ix, open, model.g, locked);
+    const first = ix.slice(0, 3).map((i) => d.ws[i]);
+    if (res[0]) return { kind: 'guess', slot: res[0][0], code: res[0][1], chance: res[0][2], count: ix.length, first, bf: res[2], cycles: lay + res[2], type: 'A' };
+    return { kind: 'brute', reason: ix.length === 0 ? 'no known word fits' : model.g <= 0 ? 'no guesses left' : '', count: ix.length, first, bf: res[2], cycles: lay + res[2], type: 'A' };
+  }
+
+  // ---- ranking: average pay per expected nerve ----
   // Pay range per target type in thousand dollars [low, high], torn.ing https://www.torn.ing/guides/cracking-complete-guide (one place).
   const PAY = {
     'INFORMANT': [30, 50], 'JUROR': [30, 50],
     'FRIEND': [10, 25], 'NEIGHBOR': [10, 25], 'NEIGHBOUR': [10, 25],
     'COLLEAGUE': [10, 30], 'EX-BOYFRIEND': [10, 30], 'EX-GIRLFRIEND': [10, 30], 'EX-HUSBAND': [10, 30], 'EX-WIFE': [10, 30],
-    'ONLINE ADVERSARY': [10, 30], 'ROMANTIC INTEREST': [10, 30]
+    'ONLINE ADVERSARY': [10, 30], 'ROMANTIC INTEREST': [10, 30],
+    'HACKER': [50, 200], 'POLICE OFFICER': [40, 90], 'DOCTOR': [35, 140], 'JUDGE': [40, 100], 'GOVERNMENT OFFICIAL': [70, 130],
+    'POLITICIAN': [60, 120], 'PORNOGRAPHY NETWORK': [80, 150], 'CAMPUS NETWORK': [60, 180], 'HEALTH SERVICE': [80, 150],
+    'GAMES DEVELOPER': [60, 149], 'RIVAL CORPORATION': [80, 250], 'POLICE DEPARTMENT': [100, 250],
+    'CRIME SYNDICATE': [100, 349], 'CRIMINAL SYNDICATE': [100, 349], 'GOVERNMENT': [150, 499],
+    'INTERNET SERVICE PROVIDER': [175, 295], 'ARMED FORCES': [400, 750], 'INTELLIGENCE AGENCY': [403, 998]
   };
   const CRACK_NERVE = 5;                  // the cracking itself (a brute force of 7 nerve is read from the button)
 
   function payOf(type) { return PAY[String(type || '').toUpperCase()] || null; }
   function payText(pay) { return pay ? '$' + pay[0] + 'k-' + pay[1] + 'k' : ''; }
 
-  // Expected nerve still to be spent on a job if no attempt fails: expected brute forces x nerve per brute force + the cracking.
-  // ready (every character found) = the cracking only. null = it cannot be worked out with certainty.
-  function expectedNerve(model, adv, bfNerve) {
+  // Expected number of BRUTE FORCE presses to do n cycles at brute forcing strength s (3.2 = three cycles and a 20 % chance of a fourth).
+  function presses(n, s) {
+    n = Math.max(0, n);
+    const a = Math.floor(Math.max(1, s)), f = Math.max(1, s) - a, T = [0];
+    for (let k = 1; k <= Math.ceil(n) + 1; k++) T[k] = 1 + (1 - f) * T[Math.max(0, k - a)] + f * T[Math.max(0, k - a - 1)];
+    const x = Math.floor(n);
+    return T[x] + (T[x + 1] - T[x]) * (n - x);
+  }
+
+  // With a strength above 1 more presses are needed than presses() of the cycles says: a press takes several cycles, so characters are
+  // revealed before they can be guessed. The number of presses for a whole job was measured by playing jobs (START_SRC, per kind, length,
+  // layers per slot and strength 2-10). In between, strength x presses is taken as a straight line; above 10 it stays at the value of 10.
+  const LAYER_PTS = [0, 1, 2, 3, 9];
+  const STRENGTH_PTS = [2, 3, 4, 5, 6, 8, 10];
+  const START_CELL = 1 + LAYER_PTS.length * STRENGTH_PTS.length;
+  // Presses for a whole job (nothing found yet) from the table. lam = layers per slot, c0 = the cycles of the whole job.
+  function startPresses(cell, L, lam, s) {
+    const along = (li) => {
+      const work = (k) => (k < 0 ? L * LAYER_PTS[li] + cell[0] : STRENGTH_PTS[k] * cell[1 + li * STRENGTH_PTS.length + k]);      // strength x presses; k = -1 is strength 1
+      const last = STRENGTH_PTS.length - 1;
+      if (s >= STRENGTH_PTS[last]) return Math.max(1, work(last) / s);
+      let k = 0;
+      while (s > STRENGTH_PTS[k]) k++;
+      const a = k === 0 ? 1 : STRENGTH_PTS[k - 1], f = (s - a) / (STRENGTH_PTS[k] - a);
+      return Math.max(1, (work(k - 1) * (1 - f) + work(k) * f) / s);
+    };
+    if (lam <= 0) return along(0);
+    if (lam >= 9) return along(4);
+    let i = 0;
+    while (i < 3 && lam > LAYER_PTS[i + 1]) i++;
+    const f = (lam - LAYER_PTS[i]) / (LAYER_PTS[i + 1] - LAYER_PTS[i]);
+    return along(i) * (1 - f) + along(i + 1) * f;
+  }
+  // Presses still needed: presses() of the cycles left, plus what the table adds for a whole job, which shrinks to nothing in step with the cycles left.
+  function pressesFor(model, adv, s) {
+    const base = Number.isFinite(adv.cycles) ? adv.cycles : adv.bf;
+    if (!(s > 1)) return base;
+    const plain = presses(base, s), kind = adv.type;
+    if (kind !== 'A' && kind !== 'B') return plain;
+    let u = 0;
+    for (const c of model.known || []) if (c < 0) u++;
+    if (!(u > 0) || !(adv.bf < u - 1e-9)) return plain;          // nothing can be guessed: the cycles are exact
+    const cell = START_SRC[kind + model.L];
+    if (!cell || cell.length !== START_CELL) return plain;
+    const lam = (model.layerSum || 0) / u, c0 = model.L * lam + cell[0];
+    if (!(c0 > 0)) return plain;
+    const more = startPresses(cell, model.L, lam, s) - presses(c0, s);
+    return Math.max(base > 0 ? Math.min(1, base) : 0, plain + more * Math.min(1, base / c0));
+  }
+
+  // Expected nerve still to be spent on a job if no attempt fails: presses x nerve per press + the cracking. Layers and strength are counted.
+  // ready (every character found) = the cracking only. null = it cannot be worked out with certainty. strength omitted = 1.
+  function expectedNerve(model, adv, bfNerve, strength) {
     if (!adv || (model.status !== 'ok' && model.status !== 'ready')) return null;
     if (adv.kind === 'ready') return CRACK_NERVE;
     if (!Number.isFinite(adv.bf) || !Number.isInteger(bfNerve) || bfNerve <= 0) return null;
-    return adv.bf * bfNerve + CRACK_NERVE;
+    const s = strength > 1 ? strength : 1;
+    return pressesFor(model, adv, s) * bfNerve + CRACK_NERVE;
   }
 
   // Order of the jobs: highest average pay per expected nerve first; equal: lower nerve; then the page order.
@@ -374,11 +674,11 @@ const F_SRC = {
     return m ? +m[1] : null;
   }
 
-  // The rig's brute forcing strength as the page prints it ("1.0000"). 'ok' = 1, 'unsupported' = another number, 'unread' = not readable.
-  function strengthMode(text) {
+  // The rig's brute forcing strength as the page prints it ("3.2000"). A number from 1 to 50 is used; anything else = not read (1 is assumed).
+  function parseStrength(text) {
     const m = typeof text === 'string' ? /^\s*(\d+(?:\.\d+)?)\s*$/.exec(text) : null;
-    if (!m) return 'unread';
-    return Math.abs(+m[1] - 1) < 1e-9 ? 'ok' : 'unsupported';
+    const s = m ? +m[1] : NaN;
+    return s >= 1 && s <= 50 ? { s, read: true } : { s: 1, read: false };
   }
 
   function chancePct(p) { return Math.min(99, Math.round(p * 100)); }
@@ -387,7 +687,7 @@ const F_SRC = {
     if (model.status === 'checking') return 'CHECKING: ' + model.reason;
     if (model.status === 'unsupported') return 'NOT SUPPORTED YET: ' + model.reason;
     if (!adv) return 'CHECKING: no word list for this length';
-    if (adv.kind === 'ready') return adv.done ? 'DONE' : 'READY TO CRACK';
+    if (adv.kind === 'ready') return adv.done ? 'DONE' : adv.allFound ? 'ALL FOUND, button inactive' : 'READY TO CRACK';
     if (adv.kind === 'guess') return 'GUESS ' + charLabel(adv.code) + ' in slot ' + (adv.slot + 1) + ', ' + chancePct(adv.chance) + '%';
     return 'BRUTE FORCE' + (adv.reason ? ', ' + adv.reason : '');
   }
@@ -395,19 +695,28 @@ const F_SRC = {
   function labelText(model, adv) {
     if (model.status !== 'ok' && model.status !== 'ready') return null;
     if (!adv) return null;
-    if (adv.kind === 'ready') return adv.done ? 'DONE' : 'READY TO CRACK';
+    if (adv.kind === 'ready') return adv.done ? 'DONE' : adv.allFound ? null : 'READY TO CRACK';
     if (adv.kind === 'guess') return 'GUESS ' + (adv.code === 26 ? 'zero' : charOf(adv.code)) + ', ' + chancePct(adv.chance) + '%';   // the frame shows the slot
     return 'BRUTE FORCE';
   }
 
-  function patternText(known) { return known.map((c) => (c < 0 ? '_' : charOf(c))).join(' '); }
+  // Found characters as letters, an open slot as "_", a slot that still has a layer as a dot.
+  function patternText(known, layers) { return known.map((c, i) => (c < 0 ? (layers && layers[i] > 0 ? '•' : '_') : charOf(c))).join(' '); }
 
   function wordsText(adv) {
     if (!adv || adv.kind === 'ready') return '';
+    if (adv.type === 'C') return 'random password';
+    if (adv.type === 'U') return 'unknown target type';
+    if (adv.type === 'B') {
+      if (adv.noFit) return 'no known word fits';
+      return adv.likely ? 'likely: ' + adv.likely.word + ' in slots ' + adv.likely.from + '-' + adv.likely.to + ', ' + adv.likely.pct + '%' : 'word + random characters';
+    }
     if (adv.count === 0) return 'no known word fits';
     if (adv.count > 20) return adv.count + ' words fit';      // too many to be useful as words; includes words nobody has reported
     return (adv.count === 1 ? 'fits: ' : adv.count + ' fit: ') + adv.first.join(', ');
   }
+
+  function layersText(n) { return n > 0 ? n + (n === 1 ? ' layer left' : ' layers left') : ''; }
 
   // ---- saved wrong guesses ----
   // rec = { k: key, wrong: [[slot, code, times], ...], found: [[slot, code], ...], at, source }
@@ -485,8 +794,9 @@ const F_SRC = {
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       codeOf, charOf, charLabel, normalizeChar, parseFoundLabel, parseHiddenLabel, parseSummary, modelRow, dictFor, cost, decide, candidates,
-      computeAdvice, adviceText, labelText, patternText, wordsText, chancePct, validRecord, migrateStore, addWrongToStore, foundPairs,
-      expectedNerve, rankJobs, payOf, payText, parseBfNerve, strengthMode, wrongTotal, PAY, CRACK_NERVE,
+      computeAdvice, adviceText, labelText, patternText, wordsText, layersText, chancePct, validRecord, migrateStore, addWrongToStore, foundPairs,
+      expectedNerve, rankJobs, payOf, payText, parseBfNerve, parseStrength, wrongTotal, presses, pressesFor, startPresses, STRENGTH_PTS, LAYER_PTS, kindOf,
+      bWords, structuresB, priorsFor, posteriorB, qBucket, btab, PAY, KIND, CRACK_NERVE, LIMIT_B, Q_EDGES,
       SUPPORTED_TYPES, VERSION, DATA_INFO, MAX_RECORDS, RECORD_MAX_AGE_MS, GUESS_WINDOW_MS
     };
     return;
@@ -520,6 +830,7 @@ const F_SRC = {
     visit: new WeakMap(),        // row element -> wrong guesses learned during this visit (used also when two rows share a key)
     cache: new WeakMap(),        // row element -> { sig, adv, renderId }
     ambiguous: new Set(),        // keys that more than one visible row shares (set at every paint)
+    lastBf: null,                // the nerve of one BRUTE FORCE press, last read from any row in this visit
     renderId: 0
   };
   const timers = { render: null };
@@ -570,15 +881,15 @@ const F_SRC = {
     return out;
   }
 
-  // The rig's brute forcing strength ("Brute forcing strength: 1.0000" under Rig Status): 'ok' (1), 'unsupported' (another number) or 'unread'.
-  function readRig() {
+  // The rig's brute forcing strength ("Brute forcing strength: 1.0000" under Rig Status): { s, read }. Not readable = 1 assumed, read false.
+  function readStrength() {
     const app = document.querySelector('.crimes-app');
-    if (!app) return 'unread';
+    if (!app) return { s: 1, read: false };
     for (const c of byCls(app, 'strength')) {
       const v = byCls(c, 'value')[0];
-      if (v) return strengthMode(v.textContent);
+      if (v) return parseStrength(v.textContent);
     }
-    return 'unread';
+    return { s: 1, read: false };
   }
 
   function slotsOf(wrapper) { return byCls(wrapper, 'charSlot'); }   // charSlotDummy___ is a different class name and never counted
@@ -590,12 +901,14 @@ const F_SRC = {
     const slots = slotsOf(wrapper);
     if (!typeEl && !slots.length && !sumEl) return null;     // not a job row
     const btn = byCls(wrapper, 'commitButton', 'button')[0];
+    const nerveEl = btn ? byCls(btn, 'nerve')[0] : null;
     return {
       type: typeEl ? typeEl.textContent : null,
       service: serviceEl ? serviceEl.textContent : null,
       summary: sumEl ? sumEl.getAttribute('aria-label') : null,
-      // the button of the row: "Brute force, 7 nerve" (or the crack button); inactive = disabled or aria-disabled="true"
-      button: btn ? { label: btn.getAttribute('aria-label'), disabled: btn.disabled === true || btn.getAttribute('aria-disabled') === 'true' } : null,
+      // the button of the row: "Brute force, 7 nerve" (or the crack button); inactive = disabled or aria-disabled="true".
+      // text and nerveText: the button's own words and the number in its nerve element (used when the label cannot be read).
+      button: btn ? { label: btn.getAttribute('aria-label'), text: btn.textContent, nerveText: nerveEl ? nerveEl.textContent : null, disabled: btn.disabled === true || btn.getAttribute('aria-disabled') === 'true' } : null,
       slots: slots.map((s) => {
         const input = s.querySelector('input');
         const disc = byCls(s, 'discoveredChar', 'span')[0];
@@ -626,7 +939,7 @@ const F_SRC = {
     if (!parts) return;
     const model = modelRow(parts);
     const slot = slotsOf(wrapper).indexOf(slotEl);
-    if (model.status !== 'ok' || slot < 0 || model.known[slot] !== -1 || model.g <= 0) return;
+    if (model.status !== 'ok' || slot < 0 || model.known[slot] !== -1 || model.layers[slot] > 0 || model.g <= 0) return;
     const now = Date.now();
     state.pending = state.pending.filter((p) => now - p.at <= GUESS_WINDOW_MS);
     state.pending.push({ row: wrapper, slot, code, at: now, gBefore: model.g, model });
@@ -733,9 +1046,9 @@ const F_SRC = {
     '.kscrk-c-rank{flex:0 0 22px;font:bold 12px Arial,sans-serif;color:#bbbbbb}',
     '.kscrk-top .kscrk-c-rank{color:#ffffff}',
     '.kscrk-c-target{flex:0 1 222px;min-width:120px}',
-    '.kscrk-c-pat{flex:0 0 96px;white-space:nowrap;font:bold 12px Arial,sans-serif;color:#ffffff}',
+    '.kscrk-c-pat{flex:0 0 132px;white-space:nowrap;font:bold 12px Arial,sans-serif;color:#ffffff}',
     '.kscrk-c-adv{flex:0 0 142px;font:bold 12px Arial,sans-serif}',
-    '.kscrk-c-nerve{flex:0 0 126px;white-space:nowrap;color:#dddddd}',
+    '.kscrk-c-nerve{flex:0 0 126px;color:#dddddd}',       // a long range such as "~226 nerve · $400k-750k" wraps to a second line instead of running into the next column
     '.kscrk-c-words{flex:1 1 0;min-width:92px;color:#bbbbbb}',
     '.kscrk-narrow .kscrk-cells{display:grid;grid-template-columns:22px auto minmax(0,1fr);gap:3px 10px;padding:7px 8px 7px 6px}',
     '.kscrk-narrow .kscrk-c-target{grid-column:2 / 4;font-weight:bold;min-width:0}',
@@ -783,7 +1096,7 @@ const F_SRC = {
   }
 
   function adviceClass(model, adv) {
-    if (adv && adv.done) return 'kscrk-wait';
+    if (adv && (adv.done || adv.allFound)) return 'kscrk-wait';
     if (model.status !== 'ok' && model.status !== 'ready') return 'kscrk-wait';
     if (!adv) return 'kscrk-wait';
     return adv.kind === 'guess' ? 'kscrk-guess' : adv.kind === 'brute' ? 'kscrk-brute' : 'kscrk-ready';
@@ -795,7 +1108,8 @@ const F_SRC = {
     return !!cur && /there are no more jobs remaining for you today/i.test(cur.textContent);
   }
 
-  function paintPanel(entries, rig) {
+  // st = { s, read }: the brute forcing strength used for the nerve. unread = the button text of a row whose nerve could not be read (or null).
+  function paintPanel(entries, st, unread) {
     const width = panel.root.getBoundingClientRect().width;
     panel.root.classList.toggle('kscrk-narrow', width > 0 && width < NARROW_PX);
     const lines = entries.map((e, idx) => {
@@ -806,16 +1120,18 @@ const F_SRC = {
       const open = (e.wrongs || []).filter((w) => m.known[w[0]] < 0);      // a slot that is found by now needs no reminder
       if (open.length) extra.push('wrong: ' + open.map((w) => charLabel(w[1]) + ' in slot ' + (w[0] + 1) + (w[2] > 1 ? ' (' + w[2] + 'x)' : '')).join(', '));
       if (e.unknownWrong) extra.push(e.unknownWrong + ' earlier wrong guess' + (e.unknownWrong > 1 ? 'es' : '') + ' not known');
-      const words = ok ? [wordsText(e.adv)].concat(extra).filter(Boolean).join(' · ') : '';
-      const pay = ok && !(e.adv && e.adv.done) ? payText(e.pay) : '';
+      const words = ok ? [wordsText(e.adv)].concat(extra).concat([layersText(m.layerSum)]).filter(Boolean).join(' · ') : '';
+      const pay = ok && !(e.adv && (e.adv.done || e.adv.allFound)) ? payText(e.pay) : '';
       const nerve = e.nerve !== null ? '~' + Math.round(e.nerve) + ' nerve' + (pay ? ' · ' + pay : '') : pay;
-      return { idx, rank: e.rank, target, pattern: m.known.length ? patternText(m.known) : '', advice: adviceText(m, e.adv), cls: adviceClass(m, e.adv), nerve, words };
+      return { idx, rank: e.rank, target, pattern: m.known.length ? patternText(m.known, m.layers) : '', advice: adviceText(m, e.adv), cls: adviceClass(m, e.adv), nerve, words };
     });
     // ranked jobs first in rank order, the rest in page order
     lines.sort((a, b) => (a.rank === null) - (b.rank === null) || (a.rank || 0) - (b.rank || 0) || a.idx - b.idx);
     const notes = ['Advice only. You type and click. Nothing is sent anywhere.', 'Ranked by average pay per expected nerve, if no attempt fails.'];
-    if (rig === 'unsupported') notes.push('Ranking: rig not supported yet');
-    else if (rig === 'unread') notes.push('Ranking: strength not read, 1 assumed');
+    if (entries.some((e) => e.model.layerSum > 0)) notes.push('• = encrypted slot, it cannot be guessed yet.');
+    if (!st.read) notes.push('Ranking: strength not read, 1 assumed');
+    else if (Math.abs(st.s - 1) > 1e-9) notes.push('Counted with brute forcing strength ' + st.s.toFixed(2) + '.');
+    if (unread !== null) notes.push('Ranking: nerve cost not read, button says "' + quote(unread) + '"');
     const sig = JSON.stringify([lines, notes, !lines.length && noJobsLeft()]);
     if (panel.sig === sig) return;
     panel.sig = sig;
@@ -894,6 +1210,7 @@ const F_SRC = {
         frame.style.width = sr.width + 'px';
         frame.style.height = sr.height + 'px';
         frame.style.lineHeight = Math.max(0, sr.height - 2) + 'px';
+        frame.style.fontSize = Math.max(9, Math.min(16, Math.floor((sr.width - 6) / 0.87))) + 'px';      // the character must fit a narrow slot
         moveTo(frame, sr.left, sr.top);
         keep.add('frame');
       }
@@ -936,7 +1253,7 @@ const F_SRC = {
   function paintWrongMarks(entry, wrapper, slots, keep) {
     const bySlot = new Map();
     for (const w of entry.wrongs || []) {
-      if (entry.model.known[w[0]] !== -1) continue;
+      if (entry.model.known[w[0]] !== -1 || entry.model.layers[w[0]] > 0) continue;      // never in a found or an encrypted slot
       if (!bySlot.has(w[0])) bySlot.set(w[0], []);
       bySlot.get(w[0]).push(charOf(w[1]));
     }
@@ -998,41 +1315,45 @@ const F_SRC = {
       const keyCount = new Map();
       for (const e of entries) if (e.model.key) keyCount.set(e.model.key, (keyCount.get(e.model.key) || 0) + 1);
       const nerveLeft = entries.some((e) => e.model.status === 'ok' && e.model.buttonActive);
+      const st = readStrength();
       state.ambiguous = new Set([...keyCount].filter((x) => x[1] > 1).map((x) => x[0]));
       for (const e of entries) {
         if (e.model.status === 'ready') {
           e.adv = computeAdvice(e.model, []);
-          // an inactive crack button while a brute force (7 nerve) can be pressed on another row: not a lack of nerve, the job is over
+          // an inactive crack button while a brute force (7 nerve) can be pressed on another row: not a lack of nerve, the job is over.
+          // Inactive and nothing else can be pressed either: it may be a lack of nerve, so it says ALL FOUND, button inactive.
           e.adv.done = e.model.buttonInactive && nerveLeft;
+          e.adv.allFound = e.model.buttonInactive && !nerveLeft;
           continue;
         }
         if (e.model.status !== 'ok') continue;
         const w = effectiveWrongs(e, keyCount.get(e.model.key) > 1);
         e.wrongs = w.list;
         e.unknownWrong = w.unknown;
-        const sig = [e.model.key, e.model.known.join(','), e.model.g, w.list.map((x) => x.join(':')).join(',')].join('|');
+        const sig = [e.model.key, e.model.known.join(','), e.model.layers.join(','), st.s, e.model.g, w.list.map((x) => x.join(':')).join(',')].join('|');
         const cached = state.cache.get(e.wrap);
         if (cached && cached.sig === sig) e.adv = cached.adv;
         else {
-          e.adv = computeAdvice(e.model, w.list);
+          e.adv = computeAdvice(e.model, w.list, { likely: true });
           if (!cached || cached.renderId < myId) state.cache.set(e.wrap, { sig, adv: e.adv, renderId: myId });
         }
       }
-      // ranking: average pay per expected nerve (only with the plain computer: brute forcing strength 1)
-      const rig = readRig();
+      // ranking: average pay per expected nerve, with the layers left and the brute forcing strength counted
+      const seen = entries.map((e) => e.model.bfNerve).find((x) => x !== null);
+      if (seen !== undefined) state.lastBf = seen;
+      let unread = null;
       for (const e of entries) {
         e.pay = payOf(e.model.type);
         e.nerve = null;
         e.rank = null;
-        if (rig === 'unsupported') continue;
-        if (e.model.status === 'ready') e.nerve = e.model.buttonActive ? CRACK_NERVE : null;      // an inactive crack button: the job is already done
-        else e.nerve = expectedNerve(e.model, e.adv, e.model.bfNerve);
+        if (e.model.status === 'ready') { e.nerve = e.model.buttonActive ? CRACK_NERVE : null; continue; }      // an inactive crack button: the job is already done
+        const bf = e.model.bfNerve !== null ? e.model.bfNerve : state.lastBf;
+        e.nerve = expectedNerve(e.model, e.adv, bf, st.s);
+        if (e.model.status === 'ok' && bf === null && unread === null) unread = e.model.bfLabel;
       }
-      if (rig !== 'unsupported') {
-        const ranks = rankJobs(entries.map((e) => ({ nerve: e.nerve, pay: e.pay })));
-        entries.forEach((e, i) => { e.rank = ranks[i]; });
-      }
-      paintPanel(entries, rig);
+      const ranks = rankJobs(entries.map((e) => ({ nerve: e.nerve, pay: e.pay })));
+      entries.forEach((e, i) => { e.rank = ranks[i]; });
+      paintPanel(entries, st, unread);
       const wraps = new Set(entries.map((e) => e.wrap));
       document.querySelectorAll('[data-kscrk-overlay]').forEach((n) => { if (!wraps.has(n.parentElement)) n.remove(); });
       for (const e of entries) paintOverlay(e);
@@ -1082,7 +1403,7 @@ const F_SRC = {
     stopNavWatch();
     state.pending = [];
     observer = new MutationObserver(onMutations);
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-label'] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-label', 'aria-disabled', 'disabled'] });
     if (!inputListening) { document.addEventListener('input', onInput, { capture: true, passive: true }); inputListening = true; }
     window.addEventListener('resize', scheduleRender);
     scheduleRender();
@@ -1102,6 +1423,7 @@ const F_SRC = {
     state.pending = [];
     state.cache = new WeakMap();
     state.visit = new WeakMap();
+    state.lastBf = null;
   }
 
   // Away from #/cracking: one light observer that only compares the address when the page itself changes. No timer.
