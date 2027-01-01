@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KS Racing Lab
 // @namespace    https://github.com/Hjunez/kingshade-leader-tools
-// @version      0.7.10
+// @version      0.7.11
 // @description  Shows the value of each racing part for the car and track you choose, on the Parts & Modifications page of Torn. Display only on the page. Two optional switches, both off until you switch them on: share your own races and cars with Kingshade, and show real race results from the KS server on Change car.
 // @author       Kingshade [4295791]
 // @updateURL    https://raw.githubusercontent.com/Hjunez/kingshade-leader-tools/main/KS_Racing_Lab_PC.user.js
@@ -3015,7 +3015,7 @@ const KSRL = (function () {
 })();
 
 /* ksrl-parts BEGIN - pure logic, no DOM, runs in Node the same way as the engine */
-const SCRIPT_VERSION = '0.7.10';
+const SCRIPT_VERSION = '0.7.11';
 // Claude choice 2026-11-09 (TUNE-LIMIT 2026-10-08: ratio/turbo differences of 0.2-0.5 % do not show in real races). Change only on owner decision.
 const EQUAL_WITHIN_PCT = 0.5;
 // 0.6.0: open for every member of faction 48039. Kingshade, Cheese and Schosetta are let in, with no extra call; anyone else is checked once with
@@ -5504,11 +5504,20 @@ function factionDataNote(reasons, end) {
 function decidePctText(p, chase) { return Math.abs(p).toFixed(chase ? 2 : 1) + ' %'; }
 // 0.7.10: "x.x % slower" / "x.x % faster"; a gap under the limit has not shown up in races: "same speed (0.01 % slower)" / "same speed (0.02 % faster)" - the real percentage stays
 // in view, in plain text (never red or green). The limit is the larger of EQUAL_WITHIN_PCT (0.5 %) and the margin of the model on the track (margin, in %; 0 or missing = none).
-// Two decimals with the tick "Chase track records"; one decimal without it, but two when one decimal would round to 0.0. Under 0.005 % it is just "same speed".
+// Two decimals with the tick "Chase track records"; one decimal without it, but two when one decimal would round to 0.0.
+// 0.7.11: the percentage is ALWAYS there: under 0.005 % it is "same speed (under 0.01 % slower)" / "same speed (under 0.01 % faster)", never just "same speed".
+function decideLimit(margin) { return Math.max(DECIDE_KEEP_PCT, typeof margin === 'number' && Number.isFinite(margin) ? margin : 0); }
+// 0.7.11: where yours stands against BEST (see decideTrack): 'none' (no car of yours) | 'best' (exactly BEST) | 'unknown' (no gap) | 'same' (inside the limit, either way) | 'slower' | 'faster'
+function trackMode(hasYours, have, gap) {
+  if (!hasYours) return 'none';
+  if (have) return 'best';
+  if (!gap || typeof gap.pct !== 'number' || !Number.isFinite(gap.pct)) return 'unknown';
+  return Math.abs(gap.pct) < decideLimit(gap.margin) ? 'same' : (gap.pct > 0 ? 'slower' : 'faster');
+}
 function decideSlower(p, chase, margin) {
-  const limit = Math.max(DECIDE_KEEP_PCT, typeof margin === 'number' && Number.isFinite(margin) ? margin : 0);
+  const limit = decideLimit(margin);
   const a = Math.abs(p);
-  if (a < 0.005) return 'same speed';
+  if (a < 0.005) return 'same speed (under 0.01 % ' + (p < 0 ? 'faster' : 'slower') + ')';
   if (a < limit) return 'same speed (' + a.toFixed(chase || a < 0.05 ? 2 : 1) + ' % ' + (p < 0 ? 'faster' : 'slower') + ')';
   return decidePctText(p, chase) + (p < 0 ? ' faster' : ' slower');
 }
@@ -5531,7 +5540,7 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
   const upgrades = Array.isArray(data.upgrades) ? data.upgrades : null;
   const out = {
     trackId: tid, trackTitle: title, surface: surface, allowed: allowed, chase: isChase, laps: null, best: null, yours: null, allWrong: false,
-    have: false, gap: null, rec: null, swaps: [], sameModelCar: null, why: '', badges: {}, badgeKinds: {}, rows: [],
+    have: false, atLeast: false, satisfied: false, mode: 'none', gap: null, rec: null, swaps: [], sameModelCar: null, why: '', badges: {}, badgeKinds: {}, rows: [],
   };
 
   // ---- laps and the races of all drivers on this track (car models of the allowed classes, enough races and drivers)
@@ -5711,11 +5720,17 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     let gap = gapBetween({ carItemId: yours.carItemId, code: yours.code, own: yours.own, lap: yours.lap, cls: yours.car.class }, { carItemId: best.carItemId, code: best.code, own: null, lap: best.lap, cls: best.cls });      // BEST is a car model, not a car of yours: no own races
     if (sameModel && best.codeFrom === 'surface' && yours.surf === 0) gap = { pct: 0, source: null, margin: 0 };   // all that is known is the surface, and it is right
     out.gap = gap;
-    out.have = gap !== null && gap.pct <= 0;
-    // 0.7.1 (Kingshade): the same car model with the same surface and under 0.5 % apart counts as having it (no tick); with the tick the exact code is needed
-    out.haveWithin = false;
-    if (!out.have && !isChase && sameModel && gap !== null && gap.pct < DECIDE_KEEP_PCT && yours.code[0] === best.code[0]) { out.have = true; out.haveWithin = true; }
+    // 0.7.11 (Kingshade 2026-12-31): the green tick (out.have) is for the EXACT best car only: the same car model AND the same code as BEST. Where only the surface of BEST is known
+    // (codeFrom 'surface', Mudpit-Colina) and yours has that surface, the code cannot differ and it counts. Another car model that the model calls "at least as fast", and the same model
+    // with another code under 0.5 % apart, are no longer "have": they show "same speed (x % slower)" or "x % faster" (out.mode).
+    out.have = sameModel && (yours.code === best.code || (best.codeFrom === 'surface' && yours.surf === 0));
+    // out.satisfied = what out.have was in 0.7.10 (at least as fast as BEST, or the same model and surface under 0.5 % apart): only the RECOMMENDATIONS use it, so they say what they said before
+    const atLeast = gap !== null && gap.pct <= 0;
+    out.atLeast = atLeast && !out.have;
+    out.satisfied = out.have || atLeast || (!isChase && sameModel && gap !== null && gap.pct < DECIDE_KEEP_PCT && yours.code[0] === best.code[0]);
   }
+  // 0.7.11: where yours stands against BEST: 'best' (exact, green ✔) | 'same' (inside the limit, either way: yellow) | 'slower' (red) | 'faster' (green, no ✔) | 'unknown' (no gap) | 'none' (no car of yours)
+  out.mode = trackMode(!!yours, out.have, out.gap);
 
   // ---- 1d) the recommendation
   const g = out.gap ? out.gap.pct : null;
@@ -5736,10 +5751,10 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     }
     return list;
   }
-  if (best && yours && sameModel && !out.have) out.swaps = swapsFor(yours.car);
+  if (best && yours && sameModel && !out.satisfied) out.swaps = swapsFor(yours.car);
   // 0.7.6: yours is another car model than BEST and not as good, but you HAVE a car of the best model (not built up for this track yet): the answer says so.
   // The one of them with the shortest model lap (equal: the lowest id), in the class and with the right surface parts.
-  if (best && yours && !sameModel && !out.have) {
+  if (best && yours && !sameModel && !out.satisfied) {
     let smc = null;
     const lapOf = function (r) { return r.lap === null ? Infinity : r.lap; };
     for (const r of rows) {
@@ -5754,7 +5769,7 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
       else if (g === null) out.rec = { kind: 'chase', text: 'The exact fastest build here is ' + best.code + '.' };
       else if (!sameModel) out.rec = { kind: 'chase', text: 'Your ' + nameCode(yours.name, yours.code) + ' is ' + decideSlower(g, true, gm) + ' than the ' + nameCode(best.name, best.code) + ' (' + src + ').', repeatsGap: true };      // 0.7.10: the row above says the same
       // 0.7.2: the same model with another build says all of it on row 2 of Change car ("You have the car, not this build ... To match it: ..."); no row of its own
-    } else if (!out.have) {
+    } else if (!out.satisfied) {
       if (sameModel) {
         if (g !== null && g < DECIDE_KEEP_PCT) out.rec = { kind: 'keep', text: 'Keep it: your ' + yours.code + ' is as fast as ' + best.code + ' in races. A rebuild would be wasted points.' };
         else if (g !== null) out.rec = { kind: 'rebuild', text: 'Build ' + best.code + ' on this car to be ' + decidePctText(g, false) + ' faster. Parts & Modifications shows what to buy.' };
@@ -5782,9 +5797,12 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
     // with the tick exactly BEST's model AND code; otherwise it says "YOUR BEST" (the best of yours, not the best car). A code with no letter is left out ("---").
     const dc = dotCode(r.code);
     if (yours && r.id === yours.id) {
-      const isBest = !!best && (isChase ? (yours.carItemId === best.carItemId && yours.code === best.code) : (sameModel && out.have));
-      out.badges[key] = (isBest ? (isChase ? 'BEST FOR RECORDS' : 'BEST CAR HERE') : 'YOUR BEST') + (hasCode(r.code) ? ' · ' + r.code : '');
-      out.badgeKinds[key] = 'good';
+      const isBest = !!best && out.have;      // 0.7.11: exactly BEST (the same model and code), with or without the tick
+      // 0.7.11 (rectification): the mark has the colour of the "Yours" row (out.mode): green only for exactly BEST, yellow same speed, red slower, green without "BEST" in the text when faster, grey when the gap is UNKNOWN;
+      // a mark that is not BEST says how far from BEST it is, with the percentage ("YOUR BEST · TS3 · same speed (0.4 % faster)")
+      const gapPhrase = !isBest && out.gap && (out.mode === 'same' || out.mode === 'slower' || out.mode === 'faster') ? ' · ' + decideSlower(out.gap.pct, isChase, out.gap.margin) : '';
+      out.badges[key] = (isBest ? (isChase ? 'BEST FOR RECORDS' : 'BEST CAR HERE') : 'YOUR BEST') + (hasCode(r.code) ? ' · ' + r.code : '') + gapPhrase;
+      out.badgeKinds[key] = isBest ? 'good' : (out.mode === 'same' ? 'same' : (out.mode === 'slower' ? 'bad' : (out.mode === 'faster' ? 'faster' : 'plain')));
     }
     else if (!r.inClass) { out.badges[key] = dc + 'class too high for this race'; out.badgeKinds[key] = 'plain'; }
     else if (r.surf === 2) { out.badges[key] = dc + 'wrong parts for this track'; out.badgeKinds[key] = 'bad'; }
@@ -5807,11 +5825,14 @@ function decideTrack(track, laps, allowedClasses, myCars, data, chase) {
 // ---- what is shown. Lines of segments { t: text, g: true when green }; { cls, segs }. Pure.
 function ansT(s, green) { return green ? { t: s, g: true } : { t: s }; }
 function ansRed(s) { return { t: s, r: true }; }
-// "x.x % slower" in red (the time gets worse), "same speed ..." in plain text. -> segments for the text "<before><phrase><after>"
+function ansYellow(s) { return { t: s, y: true }; }      // 0.7.11: same speed
+function ansGrey(s) { return { t: s, d: true }; }      // grey: UNKNOWN / none
+function ansName(s) { return { t: s, n: true }; }      // the track name of a block: bold, light
+// "x.x % slower" in red (the time gets worse), "x.x % faster" in green, "same speed ..." in yellow (0.7.11; plain text before). -> segments for the text "<before><phrase><after>"
 function slowerSegs(before, phrase, after) {
   const segs = [];
   if (before) segs.push(ansT(before));
-  segs.push(/ slower$/.test(phrase) ? ansRed(phrase) : ansT(phrase, / faster$/.test(phrase)));      // 0.7.6: "x.x % faster" is green (the time gets better), "same speed ..." plain
+  segs.push(/^same speed/.test(phrase) ? ansYellow(phrase) : (/ slower$/.test(phrase) ? ansRed(phrase) : ansT(phrase, / faster$/.test(phrase))));      // 0.7.6: "x.x % faster" is green (the time gets better); 0.7.11: "same speed ..." is yellow
   if (after) segs.push(ansT(after));
   return segs;
 }
@@ -5853,28 +5874,29 @@ function changeAnswerRows(d, ctx) {
   else add('ksrl-ans-head', [ansT('Best car for ' + d.trackTitle + ': ' + bestLabel(d) + (d.best.codeNote ? ' (' + d.best.codeNote + ')' : ''))]);
   if (d.best) {
     const y = d.yours;
+    const inRace = y && ctx && ctx.inRaceCarId === y.id;
+    const button = inRace ? 'It is already entered in this race.' : 'Click Change car on the marked car below.';
     if (d.have) {
-      const inRace = ctx && ctx.inRaceCarId === y.id;
-      const within = d.haveWithin ? ' (as fast as ' + d.best.code + ' in races)' : '';
-      const button = inRace ? 'It is already entered in this race.' : 'Click Change car on the green car below.';
-      // 0.7.7: yours is ANOTHER car model than BEST and at least as fast: it is not "the" car above, so the line says what it is
-      if (y.carItemId !== d.best.carItemId) add('ksrl-ans-line', [ansT('✔ Use your ' + nameCode(y.name, y.code) + ' #' + y.id + ' — at least as fast as the ' + nameCode(d.best.name, d.best.code) + ' (' + ((d.gap && d.gap.source) || 'model') + '). ' + button, true)]);
-      else add('ksrl-ans-line', [ansT('✔ You have it: ' + nameCode(y.name, y.code) + ' #' + y.id + within + '. ' + button, true)]);
+      // 0.7.11: the ✔ is for the EXACT best car only (the same model and code as BEST)
+      add('ksrl-ans-line ksrl-mode-best', [ansT('✔ You have it: ' + nameCode(y.name, y.code) + ' #' + y.id + '. ' + button, true)]);
     } else if (y && d.best.carItemId === y.carItemId) {
       // 0.7.2: the same car model, another build: you DO have the car
       const tail = d.chase && d.swaps.length ? ' To match it: ' + d.swaps.map(function (s) { return s.name + ', ' + s.points + ' RP'; }).join('; ') + '.' : '';
-      if (d.gap) add('ksrl-ans-line', gapSegs('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.' + tail));
-      else add('ksrl-ans-line', [ansT('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (green below).' + tail)]);
+      if (d.gap) add('ksrl-ans-line', gapSegs('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (marked below) — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.' + tail));
+      else add('ksrl-ans-line', [ansT('You have the car, not this build: your ' + nameCode(y.name, y.code) + ' (marked below).' + tail)]);
+    } else if (y && d.atLeast && d.gap) {
+      // 0.7.11: yours is ANOTHER car model than BEST and the model calls it at least as fast: no ✔ (it is not the best car); the line has the percentage and the colour of its place
+      add('ksrl-ans-line ksrl-mode-' + d.mode, gapSegs('Use your ' + nameCode(y.name, y.code) + ' #' + y.id + ' — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '. ' + button));
     } else if (y && d.sameModelCar) {
       // 0.7.6: you have a car of the best model, but it is not built up for this track yet; until it is, the answer is your best car
       const s = d.sameModelCar;
       const tail = d.chase && s.swaps.length ? ' To match it: ' + s.swaps.map(function (x) { return x.name + ', ' + x.points + ' RP'; }).join('; ') + '.' : '';
-      const before = 'You have the car, not the build: your ' + nameCode(s.name, s.code) + ' #' + s.id + ' is not built up for ' + d.trackTitle + ' yet. Until it is, use your ' + nameCode(y.name, y.code) + ' (green below)';
+      const before = 'You have the car, not the build: your ' + nameCode(s.name, s.code) + ' #' + s.id + ' is not built up for ' + d.trackTitle + ' yet. Until it is, use your ' + nameCode(y.name, y.code) + ' (marked below)';
       if (d.gap) add('ksrl-ans-line', gapSegs(before + ' — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.' + tail));
       else add('ksrl-ans-line', [ansT(before + '.' + tail)]);
     } else if (y) {
-      if (d.gap) add('ksrl-ans-line', gapSegs('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below) — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.'));
-      else add('ksrl-ans-line', [ansT('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (green below).')]);
+      if (d.gap) add('ksrl-ans-line', gapSegs('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (marked below) — ', decideSlower(d.gap.pct, d.chase, d.gap.margin), d.gap.source || 'model', '.'));
+      else add('ksrl-ans-line', [ansT('You do not have it. Use your ' + nameCode(y.name, y.code) + ' (marked below).')]);
     } else if (d.allWrong) add('ksrl-ans-line', [ansT('You do not have it. None of your cars has ' + d.surface + ' parts, which ' + d.trackTitle + ' needs.')]);
     else if (d.yoursUnknown) add('ksrl-ans-line', [ansT('Yours: UNKNOWN — no estimate for your cars here yet.')]);      // 0.7.10: no model lap and fewer than 3 own races: never a guess from other drivers' laps
     else add('ksrl-ans-line', [ansT('You do not have it. None of your cars is in a class this race lets in.')]);
@@ -5896,19 +5918,35 @@ function fasterLine(d) {
   return d.faster.name + ' is ' + decidePctText(d.faster.pct, d.chase) + ' faster but can only be won in racing events.';
 }
 
-// Your Cars: one row per track
+// Your Cars: one BLOCK per track (0.7.11), three rows (four where a prize car holds the record), a thin line between the blocks:
+//   row 1  <track> · <surface>        (the name bold and light, the surface grey)
+//   row 2  Best: <car code>           (a prize car: "Best: <prize car> (prize car, track record)" and, on a row of its own, "Best you can buy: <car code>")
+//   row 3  Yours: <car code> · <distance>, coloured by where yours stands (d.mode):
+//          best = green with ✔ (EXACTLY BEST), same = yellow, slower = red, faster = green without ✔, unknown / none = grey. The percentage is on every row where yours is not exactly BEST.
 function listAnswerRows(decs) {
-  return decs.map(function (d) {
+  const rows = [];
+  for (const d of decs) {
     const y = d.yours;
-    const bestPart = d.prize ? 'Best: ' + prizeLabel(d) + ' · Best you can buy: ' + buyLabel(d) : (d.best ? 'Best: ' + bestLabel(d) : 'No best car known for ' + d.trackTitle + ' yet.');
-    const head = d.trackTitle + ' (' + d.surface + ') · ' + bestPart + ' · ';
+    const mk = function (cls, segs, first) { rows.push({ cls: 'ksrl-ans ksrl-trk ' + cls + (first ? ' ksrl-trk-first' : ''), segs: segs }); };
+    mk('ksrl-trk-name', [ansName(d.trackTitle), ansGrey(' · ' + d.surface)], true);
+    if (d.prize) {
+      mk('ksrl-trk-best', [ansT('Best: ' + prizeLabel(d))]);
+      mk('ksrl-trk-best ksrl-trk-buy', [ansT('Best you can buy: ' + buyLabel(d))]);
+    } else mk('ksrl-trk-best', [ansT(d.best ? 'Best: ' + bestLabel(d) : 'No best car known for ' + d.trackTitle + ' yet.')]);
     let segs;
-    if (d.have) segs = [ansT(head), ansT('✔ Yours: ' + nameCode(y.name, y.code) + (d.haveWithin ? ' (as fast as ' + d.best.code + ' in races)' : ''), true)];
-    else if (y) segs = d.gap ? slowerSegs(head + 'Yours: ' + nameCode(y.name, y.code) + ', ', decideSlower(d.gap.pct, d.chase, d.gap.margin), '') : [ansT(head + 'Yours: ' + nameCode(y.name, y.code))];
-    else if (d.yoursUnknown) segs = [ansT(head + 'Yours: UNKNOWN — no estimate for your cars here yet')];
-    else segs = [ansT(head + 'Yours: none')];
-    return { cls: 'ksrl-ans ksrl-ans-track', segs: segs };
-  });
+    const label = y ? 'Yours: ' + nameCode(y.name, y.code) : '';
+    if (d.mode === 'best') segs = [ansT('✔ ' + label, true)];
+    else if (y && d.gap && (d.mode === 'same' || d.mode === 'slower' || d.mode === 'faster')) {
+      const phrase = decideSlower(d.gap.pct, d.chase, d.gap.margin) + (d.mode === 'faster' ? ' (' + (d.gap.source || 'model') + ')' : '');
+      const text = label + ' · ' + phrase;
+      segs = [d.mode === 'same' ? ansYellow(text) : (d.mode === 'slower' ? ansRed(text) : ansT(text, true))];
+    }
+    else if (y) segs = [ansGrey(label + ' · gap UNKNOWN — ' + (d.best ? 'no estimate for this car here yet' : 'no best car known here yet'))];
+    else if (d.yoursUnknown) segs = [ansGrey('Yours: UNKNOWN · gap UNKNOWN — no estimate for your cars here yet')];
+    else segs = [ansGrey('Yours: none')];
+    mk('ksrl-trk-yours ksrl-mode-' + d.mode, segs);
+  }
+  return rows;
 }
 
 // The sources behind each track of Your Cars, for "Show the data"
@@ -6057,10 +6095,12 @@ const CSS = [
   '.ksrl-race-panel{clear:both}',
   '.ksrl-cars-panel{clear:both}',
   '.ksrl-carbadge{display:inline-block;margin-left:8px;padding:0 6px;border-radius:3px;font:bold 12px/1.5 Arial,Helvetica,sans-serif;color:#fff;vertical-align:baseline}',
-  '.ksrl-cb-good{background:#2e7d32}',
+  '.ksrl-cb-good,.ksrl-cb-faster{background:#2e7d32}',
+  '.ksrl-cb-same{background:#d4a72c;color:#1a1a1a}',
   '.ksrl-cb-bad{background:#c62828}',
   '.ksrl-cb-plain{background:#6b6b6b}',
   '.ksrl-green{color:#4caf50}',
+  '.ksrl-yellow{color:#d4a72c}',
   '.ksrl-trend-red{color:#ff7b7b;font-weight:bold}',
   '.ksrl-trend-green{color:#7be09a;font-weight:bold}',
   '.ksrl-row.ksrl-legend{color:#b8b8b8;font-size:12px}',
@@ -6095,7 +6135,11 @@ const CSS = [
   '.ksrl-ans-head{font-size:15px;font-weight:bold;color:#fff}',
   '.ksrl-ans-why,.ksrl-ans-rec{font-size:13px;color:#d6d6d6}',
   '.ksrl-ans-warn{color:#ffcc66}',
-  '.ksrl-ans-track{font-size:13px;margin:3px 0}',
+  // 0.7.11: Your Cars = a block of rows per track: own CSS, explicit colours, wraps inside the box (Torn PDA, about 380 px wide)
+  '.ksrl-trk{margin:2px 0;font-size:13px;line-height:1.4;color:#e4e4e4;max-width:100%;overflow-wrap:anywhere;word-break:break-word}',
+  '.ksrl-trk-first{margin-top:7px;padding-top:6px;border-top:1px solid #444444}',
+  '.ksrl-answer>.ksrl-trk-first:first-child{margin-top:0;padding-top:0;border-top:0}',
+  '.ksrl-trk-n{font-weight:bold;color:#dddddd}',
   '.ksrl-ans-parts{font-size:14px;font-weight:bold;color:#fff}',
   '.ksrl-ans-note{margin:4px 0;font-size:12px;color:#b8b8b8}',
   '.ksrl-facnote{margin:2px 0 6px;font-size:13px;line-height:1.4;color:#a8a8a8}',
@@ -6287,6 +6331,8 @@ function boot() {
     for (const sg of segs) {
       if (sg.g) el.appendChild(h('span', 'ksrl-green', sg.t));
       else if (sg.r) el.appendChild(h('span', 'ksrl-red', sg.t));
+      else if (sg.y) el.appendChild(h('span', 'ksrl-yellow', sg.t));      // 0.7.11: same speed
+      else if (sg.n) el.appendChild(h('span', 'ksrl-trk-n', sg.t));      // 0.7.11: the track name of a block
       else if (sg.d) el.appendChild(h('span', 'ksrl-grey', sg.t));
       else el.appendChild(document.createTextNode(sg.t));
     }
@@ -6936,7 +6982,8 @@ function boot() {
       let b = null;
       for (const ch of host.children) if (ch.classList.contains('ksrl-carbadge')) b = ch;
       if (!text) { if (b) b.remove(); continue; }
-      const cls = 'ksrl-carbadge ksrl-cb-' + carBadgeKind(text, !!c.state.green && c.state.green.has(car.id));
+      const kind = c.state.kinds && c.state.kinds[String(car.id)];      // 0.7.11: the kind the decision gave (good / same / bad / faster / plain)
+      const cls = 'ksrl-carbadge ksrl-cb-' + (kind || carBadgeKind(text, !!c.state.green && c.state.green.has(car.id)));
       if (!b) { b = h('span', cls, text); host.appendChild(b); c.badgeEls.add(b); }
       else {
         if (b.className !== cls) b.className = cls;
@@ -6999,7 +7046,7 @@ function boot() {
           const dec = decideTrack(track, lapsM ? Number(lapsM[1]) : null, allowed, data.cars, dd, chase);
           noteDecs = [dec];
           answer = changeAnswerRows(dec, { inRaceCarId: inRace ? inRace.id : null });
-          c.state = { badges: dec.badges, green: new Set(dec.yours ? [dec.yours.id] : []) };
+          c.state = { badges: dec.badges, green: new Set(dec.yours ? [dec.yours.id] : []), kinds: dec.badgeKinds };
         } catch (e) { answer = [{ cls: 'ksrl-ans ksrl-ans-warn', segs: [{ t: 'UNKNOWN: the answer for this track could not be worked out.' }] }]; }
       }
       // 0.7.0: the real results of the track below the ranking. A problem here never changes the ranking or the badges above (they are made before).
@@ -7358,7 +7405,7 @@ if (typeof document === 'undefined') {
     buyAdvice: buyAdvice, recordsReadStore: recordsReadStore, recordsWriteStore: recordsWriteStore, storageNoteRows: storageNoteRows, chunkRead: chunkRead, chunkWrite: chunkWrite, chunkClear: chunkClear, chunkSt: chunkSt, CARUPGRADES_NS: CARUPGRADES_NS,
     decideTrack: decideTrack, decisionData: decisionData, classesFrom: classesFrom, highestClass: highestClass, settingsReadChase: settingsReadChase, settingsSetChase: settingsSetChase,
     changeAnswerRows: changeAnswerRows, listAnswerRows: listAnswerRows, listSourceLines: listSourceLines, partsAnswer: partsAnswer, SETTINGS_STORE: SETTINGS_STORE,
-    CHASE_TITLE: CHASE_TITLE, CHASE_TEXT: CHASE_TEXT, CODE_LEGEND: CODE_LEGEND, decideSlower: decideSlower,
+    CHASE_TITLE: CHASE_TITLE, CHASE_TEXT: CHASE_TEXT, CODE_LEGEND: CODE_LEGEND, decideSlower: decideSlower, trackMode: trackMode,
     settingsRead: settingsRead, settingsReadDetails: settingsReadDetails, settingsSetDetails: settingsSetDetails, hasCode: hasCode, nameCode: nameCode, NOT_LISTED_TEXT: NOT_LISTED_TEXT, carTracksSorted: carTracksSorted, pctSegs: pctSegs,
   };
 } else {
